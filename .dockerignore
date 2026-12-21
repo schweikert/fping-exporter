@@ -1,0 +1,7 @@
+.git
+.jj
+.local
+dist
+fping-exporter
+test
+README_screenshot.png
