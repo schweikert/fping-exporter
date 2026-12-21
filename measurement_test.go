@@ -1,100 +1,164 @@
 package main
 
-import "fmt"
-import "strconv"
-import "testing"
+import (
+	"math"
+	"testing"
+)
+
+func almostEqual(a, b, tol float64) bool {
+	return math.Abs(a-b) <= tol
+}
 
 func TestParseMeasurements(t *testing.T) {
-	{
-		testInput := ""
-		_, err := ParseMeasurements(testInput)
-		if err == nil {
-			t.Errorf("ParseMeasurements(\"%s\") failed, didn't get an error.", testInput)
-		} else if _, ok := err.(*strconv.NumError); !ok {
-			t.Errorf("ParseMeasurements(\"%s\") failed, expected error: strconv.NumError, got %v", testInput, err)
-		}
+	tests := []struct {
+		name     string
+		input    string
+		wantErr  bool
+		wantSent int
+		wantLost int
+		wantRTT  int
+		wantSum  float64
+		wantStr  string
+	}{
+		{
+			name:    "empty string",
+			input:   "",
+			wantErr: true,
+		},
+		{
+			name:    "whitespace only",
+			input:   "   \t  ",
+			wantErr: true,
+		},
+		{
+			name:    "non-numeric token",
+			input:   "10.0 abc 20.0",
+			wantErr: true,
+		},
+		{
+			name:    "negative RTT",
+			input:   "10.0 -1.5",
+			wantErr: true,
+		},
+		{
+			name:    "negative zero RTT",
+			input:   "10.0 -0.0",
+			wantErr: true,
+		},
+		{
+			name:    "NaN token",
+			input:   "10.0 NaN",
+			wantErr: true,
+		},
+		{
+			name:    "Inf token",
+			input:   "10.0 +Inf",
+			wantErr: true,
+		},
+		{
+			name:     "partial loss",
+			input:    "- 30.23 -",
+			wantSent: 3,
+			wantLost: 2,
+			wantRTT:  1,
+			wantSum:  0.03023,
+			wantStr:  "30.230 - -",
+		},
+		{
+			name:     "sorted float64 precision",
+			input:    "40 30.23 35.0001",
+			wantSent: 3,
+			wantLost: 0,
+			wantRTT:  3,
+			wantSum:  0.1052301,
+			wantStr:  "30.230 35.000 40.000",
+		},
+		{
+			name:     "mixed lost and received",
+			input:    "50.2 30.1 - 40",
+			wantSent: 4,
+			wantLost: 1,
+			wantRTT:  3,
+			wantSum:  0.1203,
+			wantStr:  "30.100 40.000 50.200 -",
+		},
+		{
+			name:     "all lost",
+			input:    "- - -",
+			wantSent: 3,
+			wantLost: 3,
+			wantRTT:  0,
+			wantSum:  0,
+			wantStr:  "- - -",
+		},
+		{
+			name:     "arbitrary horizontal whitespace",
+			input:    "  50.2\t\t30.1   -  40  ",
+			wantSent: 4,
+			wantLost: 1,
+			wantRTT:  3,
+			wantSum:  0.1203,
+			wantStr:  "30.100 40.000 50.200 -",
+		},
+		{
+			name:     "zero RTT allowed",
+			input:    "0.0 0.05",
+			wantSent: 2,
+			wantLost: 0,
+			wantRTT:  2,
+			wantSum:  0.00005,
+			wantStr:  "0.000 0.050",
+		},
 	}
 
-	{
-		testInput := "- 30.23 -"
-		testOutput := "30.230 - -"
-		m, err := ParseMeasurements(testInput)
-		if err != nil {
-			t.Errorf("ParseMeasurements(\"%s\") failed, got error: %v", testInput, err)
-		}
-		if m.String() != testOutput {
-			t.Errorf("ParseMeasurements(\"%s\") failed, expected %v, got %v", testInput, testOutput, m.String())
-		}
-	}
-
-	{
-		testInput := "40 30.23 35.0001"
-		testOutput := "30.230 35.000 40.000"
-		m, err := ParseMeasurements(testInput)
-		if err != nil {
-			t.Errorf("ParseMeasurements(\"%s\") failed, got error: %v", testInput, err)
-		}
-		if m.String() != testOutput {
-			t.Errorf("ParseMeasurements(\"%s\") failed, expected %v, got %v", testInput, testOutput, m.String())
-		}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := ParseMeasurements(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ParseMeasurements(%q) = %+v, want error", tc.input, m)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseMeasurements(%q) unexpected error: %v", tc.input, err)
+			}
+			if m.SentCount() != tc.wantSent {
+				t.Errorf("SentCount() = %d, want %d", m.SentCount(), tc.wantSent)
+			}
+			if m.LostCount() != tc.wantLost {
+				t.Errorf("LostCount() = %d, want %d", m.LostCount(), tc.wantLost)
+			}
+			if m.RTTCount() != tc.wantRTT {
+				t.Errorf("RTTCount() = %d, want %d", m.RTTCount(), tc.wantRTT)
+			}
+			if !almostEqual(m.RTTSum(), tc.wantSum, 1e-12) {
+				t.Errorf("RTTSum() = %.15f, want %.15f", m.RTTSum(), tc.wantSum)
+			}
+			if m.String() != tc.wantStr {
+				t.Errorf("String() = %q, want %q", m.String(), tc.wantStr)
+			}
+		})
 	}
 }
 
-func TestLen(t *testing.T) {
-	testInput := "50.2 30.1 - 40"
-	m, err := ParseMeasurements(testInput)
+func TestMeasurementsFloat64Precision(t *testing.T) {
+	// With strconv.ParseFloat(..., 32), "30.23" became 0.03022999954223633.
+	m, err := ParseMeasurements("30.23")
 	if err != nil {
-		t.Errorf("ParseMeasurements(\"%s\") failed, got error: %v", testInput, err)
+		t.Fatalf("ParseMeasurements unexpected error: %v", err)
 	}
-	if m.Len() != 4 {
-		t.Errorf("ParseMeasurements(\"%s\").Len() failed, expected: 4, got: %d", testInput, m.Len())
+	if !almostEqual(m.RTTSum(), 0.03023, 1e-12) {
+		t.Errorf("RTTSum() = %.17g, want 0.03023 within 1e-12", m.RTTSum())
 	}
 }
 
-func TestGetSentCount(t *testing.T) {
-	testInput := "50.2 30.1 - 40"
-	testOutput := 4
-	m, err := ParseMeasurements(testInput)
-	if err != nil {
-		t.Errorf("ParseMeasurements(\"%s\") failed, got error: %v", testInput, err)
-	}
-	if m.GetSentCount() != testOutput {
-		t.Errorf("ParseMeasurements(\"%s\").GetSentCount() failed, expected: %d, got: %d", testInput, testOutput, m.Len())
-	}
-}
-
-func TestGetLostCount(t *testing.T) {
-	testInput := "50.2 30.1 - 40"
-	testOutput := 1
-	m, err := ParseMeasurements(testInput)
-	if err != nil {
-		t.Errorf("ParseMeasurements(\"%s\") failed, got error: %v", testInput, err)
-	}
-	if m.GetLostCount() != testOutput {
-		t.Errorf("ParseMeasurements(\"%s\").GetLostCount() failed, expected: %d, got: %d", testInput, testOutput, m.Len())
-	}
-}
-
-func TestGetRTTSum(t *testing.T) {
-	testInput := "50.2 30.1 - 40"
-	testOutput := "0.120"
-	m, err := ParseMeasurements(testInput)
-	if err != nil {
-		t.Errorf("ParseMeasurements(\"%s\") failed, got error: %v", testInput, err)
-	}
-	if fmt.Sprintf("%.3f", m.GetRTTSum()) != testOutput {
-		t.Errorf("ParseMeasurements(\"%s\").GetRTTSum() failed, expected: %s, got: %.3f", testInput, testOutput, m.GetRTTSum())
-	}
-}
-
-func TestGetRTTCount(t *testing.T) {
-	testInput := "50.2 30.1 - 40"
-	testOutput := 3
-	m, err := ParseMeasurements(testInput)
-	if err != nil {
-		t.Errorf("ParseMeasurements(\"%s\") failed, got error: %v", testInput, err)
-	}
-	if m.GetRTTCount() != testOutput {
-		t.Errorf("ParseMeasurements(\"%s\").GetRTTCount() failed, expected: %d, got: %d", testInput, testOutput, m.GetRTTCount())
+func BenchmarkParseMeasurements(b *testing.B) {
+	line := "12.34 11.98 13.01 - 12.45 12.11 11.89 12.67 12.22 12.05 13.44 12.31 12.09 - 12.56 12.18 12.03 12.74 12.28 12.15"
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ParseMeasurements(line); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
