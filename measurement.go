@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -13,27 +14,72 @@ type Measurements struct {
 	lost []bool
 }
 
+func isHorizontalSpace(b byte) bool {
+	return b == ' ' || b == '\t'
+}
+
+// ParseMeasurements parses the space-separated RTT list produced by `fping -C`
+// (for example, "30.23 - 40.5"). Each token is either "-" for a lost probe or
+// a non-negative finite millisecond RTT. Arbitrary horizontal whitespace
+// (spaces and tabs) is tolerated; empty, whitespace-only, or invalid inputs
+// return an error.
 func ParseMeasurements(text string) (Measurements, error) {
-	valuesText := strings.Split(text, " ")
-	m := Measurements{
-		rtt:  make([]float64, len(valuesText)),
-		lost: make([]bool, len(valuesText)),
-	}
-	for i, valText := range valuesText {
-		if valText == "-" {
-			m.lost[i] = true
-		} else {
-			m.lost[i] = false
-			rttMs, err := strconv.ParseFloat(valText, 64)
-			if err != nil {
-				return Measurements{}, fmt.Errorf("invalid RTT %q: %w", valText, err)
-			}
-			if math.IsNaN(rttMs) || math.IsInf(rttMs, 0) || rttMs < 0 || math.Signbit(rttMs) {
-				return Measurements{}, fmt.Errorf("invalid RTT %q: must be finite and non-negative", valText)
-			}
-			m.rtt[i] = rttMs / 1000.0
+	n := len(text)
+	count := 0
+	for i := 0; i < n; {
+		for i < n && isHorizontalSpace(text[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		count++
+		for i < n && !isHorizontalSpace(text[i]) {
+			i++
 		}
 	}
+	if count == 0 {
+		return Measurements{}, errors.New("empty measurement list")
+	}
+
+	m := Measurements{
+		rtt:  make([]float64, 0, count),
+		lost: make([]bool, 0, count),
+	}
+
+	for i := 0; i < n; {
+		// Skip horizontal whitespace between tokens.
+		for i < n && isHorizontalSpace(text[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+
+		start := i
+		for i < n && !isHorizontalSpace(text[i]) {
+			i++
+		}
+		tok := text[start:i]
+
+		if tok == "-" {
+			m.rtt = append(m.rtt, 0)
+			m.lost = append(m.lost, true)
+			continue
+		}
+
+		rttMs, err := strconv.ParseFloat(tok, 64)
+		if err != nil {
+			return Measurements{}, fmt.Errorf("invalid RTT %q: %w", tok, err)
+		}
+		if math.IsNaN(rttMs) || math.IsInf(rttMs, 0) || rttMs < 0 || math.Signbit(rttMs) {
+			return Measurements{}, fmt.Errorf("invalid RTT %q: must be finite and non-negative", tok)
+		}
+
+		m.rtt = append(m.rtt, rttMs/1000.0)
+		m.lost = append(m.lost, false)
+	}
+
 	sort.Sort(m)
 	return m, nil
 }
