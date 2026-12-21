@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,11 +24,14 @@ func ParseMeasurements(text string) (Measurements, error) {
 			m.lost[i] = true
 		} else {
 			m.lost[i] = false
-			rtt, err := strconv.ParseFloat(valText, 32)
+			rttMs, err := strconv.ParseFloat(valText, 64)
 			if err != nil {
-				return m, err
+				return Measurements{}, fmt.Errorf("invalid RTT %q: %w", valText, err)
 			}
-			m.rtt[i] = float64(rtt) / 1000.0
+			if math.IsNaN(rttMs) || math.IsInf(rttMs, 0) || rttMs < 0 || math.Signbit(rttMs) {
+				return Measurements{}, fmt.Errorf("invalid RTT %q: must be finite and non-negative", valText)
+			}
+			m.rtt[i] = rttMs / 1000.0
 		}
 	}
 	sort.Sort(m)

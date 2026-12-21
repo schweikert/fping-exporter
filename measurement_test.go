@@ -26,6 +26,31 @@ func TestParseMeasurements(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "non-numeric token",
+			input:   "10.0 abc 20.0",
+			wantErr: true,
+		},
+		{
+			name:    "negative RTT",
+			input:   "10.0 -1.5",
+			wantErr: true,
+		},
+		{
+			name:    "negative zero RTT",
+			input:   "10.0 -0.0",
+			wantErr: true,
+		},
+		{
+			name:    "NaN token",
+			input:   "10.0 NaN",
+			wantErr: true,
+		},
+		{
+			name:    "Inf token",
+			input:   "10.0 +Inf",
+			wantErr: true,
+		},
+		{
 			name:     "partial loss",
 			input:    "- 30.23 -",
 			wantSent: 3,
@@ -60,6 +85,15 @@ func TestParseMeasurements(t *testing.T) {
 			wantRTT:  0,
 			wantSum:  0,
 			wantStr:  "- - -",
+		},
+		{
+			name:     "zero RTT allowed",
+			input:    "0.0 0.05",
+			wantSent: 2,
+			wantLost: 0,
+			wantRTT:  2,
+			wantSum:  0.00005,
+			wantStr:  "0.000 0.050",
 		},
 	}
 
