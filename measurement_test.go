@@ -151,14 +151,3 @@ func BenchmarkParseMeasurements(b *testing.B) {
 		}
 	}
 }
-
-func TestLen(t *testing.T) {
-	testInput := "50.2 30.1 - 40"
-	m, err := ParseMeasurements(testInput)
-	if err != nil {
-		t.Errorf("ParseMeasurements(\"%s\") failed, got error: %v", testInput, err)
-	}
-	if m.Len() != 4 {
-		t.Errorf("ParseMeasurements(\"%s\").Len() failed, expected: 4, got: %d", testInput, m.Len())
-	}
-}

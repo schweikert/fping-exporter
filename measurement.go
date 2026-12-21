@@ -4,14 +4,23 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
 
+// defaultRTTCap matches the default `fping -C` probe count so typical cycles
+// allocate the RTT slice once.
+const defaultRTTCap = 20
+
+// Measurements holds the parsed results of a single `fping -C` cycle for one
+// target. Received RTTs are stored in seconds, sorted ascending, while lost
+// probes are tracked via `sent - len(rtts)`. Measurements values are immutable
+// once constructed by ParseMeasurements.
 type Measurements struct {
-	rtt  []float64
-	lost []bool
+	sent   int
+	rtts   []float64
+	rttSum float64
 }
 
 func isHorizontalSpace(b byte) bool {
@@ -24,28 +33,8 @@ func isHorizontalSpace(b byte) bool {
 // (spaces and tabs) is tolerated; empty, whitespace-only, or invalid inputs
 // return an error.
 func ParseMeasurements(text string) (Measurements, error) {
+	var m Measurements
 	n := len(text)
-	count := 0
-	for i := 0; i < n; {
-		for i < n && isHorizontalSpace(text[i]) {
-			i++
-		}
-		if i >= n {
-			break
-		}
-		count++
-		for i < n && !isHorizontalSpace(text[i]) {
-			i++
-		}
-	}
-	if count == 0 {
-		return Measurements{}, errors.New("empty measurement list")
-	}
-
-	m := Measurements{
-		rtt:  make([]float64, 0, count),
-		lost: make([]bool, 0, count),
-	}
 
 	for i := 0; i < n; {
 		// Skip horizontal whitespace between tokens.
@@ -61,10 +50,9 @@ func ParseMeasurements(text string) (Measurements, error) {
 			i++
 		}
 		tok := text[start:i]
+		m.sent++
 
 		if tok == "-" {
-			m.rtt = append(m.rtt, 0)
-			m.lost = append(m.lost, true)
 			continue
 		}
 
@@ -76,82 +64,58 @@ func ParseMeasurements(text string) (Measurements, error) {
 			return Measurements{}, fmt.Errorf("invalid RTT %q: must be finite and non-negative", tok)
 		}
 
-		m.rtt = append(m.rtt, rttMs/1000.0)
-		m.lost = append(m.lost, false)
+		rttSec := rttMs / 1000.0
+		// Allocate lazily so 100% packet loss incurs zero allocations.
+		if m.rtts == nil {
+			m.rtts = make([]float64, 0, defaultRTTCap)
+		}
+		m.rtts = append(m.rtts, rttSec)
+		m.rttSum += rttSec
 	}
 
-	sort.Sort(m)
+	if m.sent == 0 {
+		return Measurements{}, errors.New("empty measurement list")
+	}
+
+	slices.Sort(m.rtts)
 	return m, nil
 }
 
-func (m Measurements) Len() int {
-	return len(m.rtt)
-}
-
-func (m Measurements) Less(i, j int) bool {
-	if m.lost[i] {
-		return false
-	}
-	if m.lost[j] {
-		return true
-	}
-	return m.rtt[i] < m.rtt[j]
-}
-
-func (m Measurements) Swap(i, j int) {
-	m.rtt[i], m.rtt[j] = m.rtt[j], m.rtt[i]
-	m.lost[i], m.lost[j] = m.lost[j], m.lost[i]
-}
-
+// String formats the sorted received RTTs in milliseconds followed by "-" for
+// each lost probe, separated by single spaces.
 func (m Measurements) String() string {
-	var str strings.Builder
-	for i := range m.rtt {
-		if i != 0 {
-			str.WriteString(" ")
+	var b strings.Builder
+	for i, rtt := range m.rtts {
+		if i > 0 {
+			b.WriteByte(' ')
 		}
-		if m.lost[i] {
-			str.WriteString("-")
-		} else {
-			str.WriteString(fmt.Sprintf("%.3f", m.rtt[i] * 1000.0))
-		}
+		fmt.Fprintf(&b, "%.3f", rtt*1000.0)
 	}
-	return str.String()
+	for i := len(m.rtts); i < m.sent; i++ {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteByte('-')
+	}
+	return b.String()
 }
 
 // SentCount returns the total number of probes sent in the cycle (received + lost).
 func (m Measurements) SentCount() int {
-	return len(m.lost)
+	return m.sent
 }
 
 // LostCount returns the number of probes that did not receive a reply.
 func (m Measurements) LostCount() int {
-	var count int
-	for _, val := range m.lost {
-		if val {
-			count++
-		}
-	}
-	return count
-}
-
-// RTTSum returns the sum of all received round-trip times in seconds.
-func (m Measurements) RTTSum() float64 {
-	var sum float64
-	for i, val := range m.rtt {
-		if !m.lost[i] {
-			sum += val
-		}
-	}
-	return sum
+	return m.sent - len(m.rtts)
 }
 
 // RTTCount returns the number of probes with a measured round-trip time.
 func (m Measurements) RTTCount() int {
-	var count int
-	for _, val := range m.lost {
-		if !val {
-			count++
-		}
-	}
-	return count
+	return len(m.rtts)
+}
+
+// RTTSum returns the sum of all received round-trip times in seconds.
+func (m Measurements) RTTSum() float64 {
+	return m.rttSum
 }
