@@ -80,28 +80,28 @@ func (t *Target) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(
 		fpingSentCountDesc,
 		prometheus.GaugeValue,
-		float64(t.measurements.GetSentCount()),
+		float64(t.measurements.SentCount()),
 	)
 
 	// fping_lost_count
 	ch <- prometheus.MustNewConstMetric(
 		fpingLostCountDesc,
 		prometheus.GaugeValue,
-		float64(t.measurements.GetLostCount()),
+		float64(t.measurements.LostCount()),
 	)
 
 	// sum
 	ch <- prometheus.MustNewConstMetric(
 		fpingRTTSumDesc,
 		prometheus.GaugeValue,
-		t.measurements.GetRTTSum(),
+		t.measurements.RTTSum(),
 	)
 
 	// count
 	ch <- prometheus.MustNewConstMetric(
 		fpingRTTCountDesc,
 		prometheus.GaugeValue,
-		float64(t.measurements.GetRTTCount()),
+		float64(t.measurements.RTTCount()),
 	)
 
 	count := float64(len(t.measurements.rtt))

@@ -123,17 +123,17 @@ func TestParseMeasurements(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseMeasurements(%q) unexpected error: %v", tc.input, err)
 			}
-			if m.GetSentCount() != tc.wantSent {
-				t.Errorf("GetSentCount() = %d, want %d", m.GetSentCount(), tc.wantSent)
+			if m.SentCount() != tc.wantSent {
+				t.Errorf("SentCount() = %d, want %d", m.SentCount(), tc.wantSent)
 			}
-			if m.GetLostCount() != tc.wantLost {
-				t.Errorf("GetLostCount() = %d, want %d", m.GetLostCount(), tc.wantLost)
+			if m.LostCount() != tc.wantLost {
+				t.Errorf("LostCount() = %d, want %d", m.LostCount(), tc.wantLost)
 			}
-			if m.GetRTTCount() != tc.wantRTT {
-				t.Errorf("GetRTTCount() = %d, want %d", m.GetRTTCount(), tc.wantRTT)
+			if m.RTTCount() != tc.wantRTT {
+				t.Errorf("RTTCount() = %d, want %d", m.RTTCount(), tc.wantRTT)
 			}
-			if !almostEqual(m.GetRTTSum(), tc.wantSum, 1e-6) {
-				t.Errorf("GetRTTSum() = %.15f, want %.15f", m.GetRTTSum(), tc.wantSum)
+			if !almostEqual(m.RTTSum(), tc.wantSum, 1e-6) {
+				t.Errorf("RTTSum() = %.15f, want %.15f", m.RTTSum(), tc.wantSum)
 			}
 			if m.String() != tc.wantStr {
 				t.Errorf("String() = %q, want %q", m.String(), tc.wantStr)
@@ -151,6 +151,7 @@ func BenchmarkParseMeasurements(b *testing.B) {
 		}
 	}
 }
+
 func TestLen(t *testing.T) {
 	testInput := "50.2 30.1 - 40"
 	m, err := ParseMeasurements(testInput)
