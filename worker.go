@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os/exec"
 	"strconv"
@@ -154,36 +155,82 @@ func (w *Worker) cycleRun(sleepTime time.Duration) {
 		}
 	}
 
-	w.addResults(errbuf.String())
+	w.addResults(&errbuf)
 }
 
-func (w *Worker) addResults(fpingOutput string) {
-	scanner := bufio.NewScanner(strings.NewReader(fpingOutput))
+// fpingOutput holds parsed per-host measurements and any non-measurement
+// diagnostic lines (for example DNS lookup errors) emitted on fping stderr.
+type fpingOutput struct {
+	hosts       map[string]Measurements
+	diagnostics []string
+}
+
+// parseFpingOutput parses the stderr output of `fping -q -C <N>`.
+//
+// In multi-host mode, fping right-pads hostnames to align the " : " delimiter
+// (for example, "127.0.0.1    : 0.04 0.03" or "2001:db8::1  : 0.42 -"). Using
+// strings.Cut on " : " preserves colons inside IPv6 literals while separating
+// host and RTT tokens without intermediate slice allocations.
+func parseFpingOutput(r io.Reader) (fpingOutput, error) {
+	out := fpingOutput{
+		hosts: make(map[string]Measurements),
+	}
+
+	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
-		// Split host and results
-		text := strings.SplitN(scanner.Text(), " : ", 2)
-		if len(text) != 2 {
-			slog.Warn("fping diagnostic", "line", scanner.Text())
+		line := scanner.Text()
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
 
-		// Find target
-		host := TargetSpec{host: strings.TrimSpace(text[0])}
+		hostPart, valuesPart, ok := strings.Cut(line, " : ")
+		if !ok {
+			out.diagnostics = append(out.diagnostics, line)
+			continue
+		}
+
+		host := strings.TrimSpace(hostPart)
+		if host == "" {
+			out.diagnostics = append(out.diagnostics, line)
+			continue
+		}
+
+		m, err := ParseMeasurements(valuesPart)
+		if err != nil {
+			out.diagnostics = append(out.diagnostics, fmt.Sprintf("%s (%v)", line, err))
+			continue
+		}
+
+		if _, dup := out.hosts[host]; dup {
+			out.diagnostics = append(out.diagnostics, fmt.Sprintf("duplicate fping output line for host %q", host))
+		}
+		out.hosts[host] = m
+	}
+	if err := scanner.Err(); err != nil {
+		return out, fmt.Errorf("reading fping output: %w", err)
+	}
+
+	return out, nil
+}
+
+func (w *Worker) addResults(r io.Reader) {
+	parsed, err := parseFpingOutput(r)
+	if err != nil {
+		slog.Error("error reading fping output", "err", err)
+		return
+	}
+	for _, diag := range parsed.diagnostics {
+		slog.Warn("fping diagnostic", "line", diag)
+	}
+
+	for host, measurements := range parsed.hosts {
 		w.mu.RLock()
-		t, ok := w.targets[host]
+		t, ok := w.targets[TargetSpec{host: host}]
 		w.mu.RUnlock()
 		if !ok {
-			slog.Warn("fping result for unknown target", "host", host.host)
+			slog.Warn("fping result for unknown target", "host", host)
 			continue
 		}
-
-		// Parse results
-		measurements, err := ParseMeasurements(text[1])
-		if err != nil {
-			slog.Warn("error parsing fping measurements", "host", host.host, "values", text[1], "err", err)
-			continue
-		}
-
 		t.AddMeasurements(measurements)
 	}
 }
