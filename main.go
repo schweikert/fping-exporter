@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,13 +32,6 @@ var (
 	buildDate    = "unknown"
 )
 
-var fpingFallbackDirs = []string{
-	"/usr/local/bin",
-	"/usr/local/sbin",
-	"/usr/bin",
-	"/usr/sbin",
-}
-
 // cliConfig holds parsed and validated command-line options.
 type cliConfig struct {
 	Listen   string
@@ -59,7 +50,7 @@ var opts = cliConfig{
 	Count:  20,
 }
 
-// --- Target & Binary Validation ---
+// --- Target Validation ---
 
 // validateHost verifies that a raw `?target=` value is a safe printable-ASCII
 // host or IP literal that cannot inject whitespace, control characters, or CLI
@@ -84,51 +75,6 @@ func validateHost(raw string) error {
 		if raw[i] <= 0x20 || raw[i] >= 0x7f {
 			return errors.New("target must contain only printable ASCII characters without whitespace")
 		}
-	}
-	return nil
-}
-
-// resolveBinary locates an executable fping binary. When spec is a bare name
-// (contains no '/'), it checks PATH via exec.LookPath and then checks the same
-// binary name in standard system install directories.
-func resolveBinary(spec string) (string, error) {
-	if spec == "" {
-		return "", errors.New("fping binary path must not be empty")
-	}
-
-	if strings.Contains(spec, "/") {
-		if err := checkExecutable(spec); err != nil {
-			return "", fmt.Errorf("fping binary %q: %w", spec, err)
-		}
-		return spec, nil
-	}
-
-	if p, err := exec.LookPath(spec); err == nil {
-		if err := checkExecutable(p); err == nil {
-			return p, nil
-		}
-	}
-
-	for _, dir := range fpingFallbackDirs {
-		candidate := filepath.Join(dir, spec)
-		if err := checkExecutable(candidate); err == nil {
-			return candidate, nil
-		}
-	}
-
-	return "", fmt.Errorf("could not find executable %q in PATH or standard directories (%s)", spec, strings.Join(fpingFallbackDirs, ", "))
-}
-
-func checkExecutable(path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if info.IsDir() {
-		return errors.New("path is a directory")
-	}
-	if info.Mode().Perm()&0o111 == 0 {
-		return errors.New("file is not executable")
 	}
 	return nil
 }
@@ -297,12 +243,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	fpingPath, err := resolveBinary(cfg.Fping)
+	runner, err := NewExecRunner(cfg.Fping)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	cfg.Fping = fpingPath
+	cfg.Fping = runner.binaryPath
 	opts = cfg
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))

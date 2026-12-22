@@ -2,14 +2,10 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +43,7 @@ func normalizeWorkerSpec(spec WorkerSpec) WorkerSpec {
 type Worker struct {
 	mu      sync.RWMutex
 	spec    WorkerSpec
+	prober  Prober
 	targets map[TargetSpec]*Target
 }
 
@@ -56,6 +53,7 @@ func NewWorker(spec WorkerSpec) *Worker {
 
 	w := &Worker{
 		spec:    spec,
+		prober:  &ExecRunner{binaryPath: opts.Fping},
 		targets: make(map[TargetSpec]*Target),
 	}
 
@@ -101,27 +99,6 @@ func (w *Worker) snapshotTargets() []*Target {
 	return targets
 }
 
-// buildFpingArgs constructs the `fping` argument vector for a cycle.
-// It always places "--" immediately before host arguments so no target value
-// can ever be interpreted by fping as a command-line option.
-func buildFpingArgs(spec WorkerSpec, hosts []string) []string {
-	// Budget 50% of the period across `count` rounds (`period * 500ms / count`)
-	// so all rounds plus final probe timeout and DNS lookups finish well before
-	// the next scrape.
-	count := max(spec.count, 1)
-	packetIntervalMs := spec.period.Milliseconds() / 2 / int64(count)
-	args := make([]string, 0, 8+len(hosts))
-	args = append(args,
-		"-q", // quiet
-		"-p", strconv.FormatInt(packetIntervalMs, 10),
-		"-C", strconv.FormatUint(uint64(count), 10),
-		"-i", strconv.FormatUint(uint64(spec.minWait), 10),
-		"--",
-	)
-	args = append(args, hosts...)
-	return args
-}
-
 func (w *Worker) cycleRun(sleepTime time.Duration) {
 	time.Sleep(sleepTime)
 
@@ -140,33 +117,18 @@ func (w *Worker) cycleRun(sleepTime time.Duration) {
 	for i, t := range targets {
 		hosts[i] = t.spec.host
 	}
-	fpingArgs := buildFpingArgs(w.spec, hosts)
 
 	ctx, cancel := context.WithTimeout(context.Background(), w.spec.period)
 	defer cancel()
-	slog.Debug("starting fping", "args", fpingArgs)
 
-	cmd := exec.CommandContext(ctx, opts.Fping, fpingArgs...)
-	var outbuf, errbuf bytes.Buffer
-	cmd.Stdout = &outbuf
-	cmd.Stderr = &errbuf
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			slog.Error("failed to run fping", "err", err)
-			return
-		}
-		// fping exits 1 when some hosts are unreachable and 2 when some host
-		// addresses could not be resolved; stderr still contains valid results
-		// for all other hosts in the batch.
-		code := exitErr.ExitCode()
-		if code != 1 && code != 2 {
-			slog.Error("fping exited with error", "exit_code", code, "stderr", strings.TrimSpace(errbuf.String()))
-			return
-		}
+	slog.Debug("starting probe cycle", "targets", len(hosts))
+	out, err := w.prober.Probe(ctx, w.spec, hosts)
+	if err != nil {
+		slog.Error("probe cycle failed", "err", err)
+		return
 	}
 
-	w.addResults(&errbuf)
+	w.applyOutput(out)
 }
 
 // fpingOutput holds parsed per-host measurements and any non-measurement
@@ -224,12 +186,7 @@ func parseFpingOutput(r io.Reader) (fpingOutput, error) {
 	return out, nil
 }
 
-func (w *Worker) addResults(r io.Reader) {
-	parsed, err := parseFpingOutput(r)
-	if err != nil {
-		slog.Error("error reading fping output", "err", err)
-		return
-	}
+func (w *Worker) applyOutput(parsed fpingOutput) {
 	for _, diag := range parsed.diagnostics {
 		slog.Warn("fping diagnostic", "line", diag)
 	}

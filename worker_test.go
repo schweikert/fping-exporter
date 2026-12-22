@@ -100,7 +100,7 @@ func TestWorkerConcurrentTargetRegistrationAndResults(t *testing.T) {
 		}(g)
 	}
 
-	// Concurrent snapshotting and result updates (simulating cycleRun + addResults).
+	// Concurrent snapshotting and result updates (simulating cycleRun + applyOutput).
 	for range 2 {
 		wg.Add(1)
 		go func() {
@@ -111,7 +111,12 @@ func TestWorkerConcurrentTargetRegistrationAndResults(t *testing.T) {
 				for _, tgt := range snap {
 					fmt.Fprintf(&b, "%s : 1.0 2.0 3.0\n", tgt.spec.host)
 				}
-				w.addResults(strings.NewReader(b.String()))
+				parsed, err := parseFpingOutput(strings.NewReader(b.String()))
+				if err != nil {
+					t.Errorf("parseFpingOutput: %v", err)
+					return
+				}
+				w.applyOutput(parsed)
 			}
 		}()
 	}
@@ -120,23 +125,5 @@ func TestWorkerConcurrentTargetRegistrationAndResults(t *testing.T) {
 
 	if got := len(w.snapshotTargets()); got != 200 {
 		t.Fatalf("snapshotTargets() len = %d, want 200", got)
-	}
-}
-
-func TestBuildFpingArgs(t *testing.T) {
-	spec := WorkerSpec{
-		period:  60 * time.Second,
-		count:   20,
-		minWait: 10,
-	}
-	got := buildFpingArgs(spec, []string{"127.0.0.1", "::1"})
-	want := []string{"-q", "-p", "1500", "-C", "20", "-i", "10", "--", "127.0.0.1", "::1"}
-	if len(got) != len(want) {
-		t.Fatalf("buildFpingArgs() = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("arg[%d] = %q, want %q (full: %v)", i, got[i], want[i], got)
-		}
 	}
 }
