@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -33,7 +33,6 @@ type Worker struct {
 }
 
 func NewWorker(spec WorkerSpec) *Worker {
-	log.Println("New worker (period:", spec.period, ")")
 	// initialize defaults
 	spec.count = opts.Count
 	spec.minWait = defaultMinWait
@@ -42,6 +41,8 @@ func NewWorker(spec WorkerSpec) *Worker {
 	if spec.period < 15*time.Second {
 		spec.minWait = 1
 	}
+
+	slog.Info("starting worker", "period", spec.period, "count", spec.count, "min_wait_ms", spec.minWait)
 
 	// create Worker
 	w := Worker{
@@ -96,7 +97,7 @@ func (w *Worker) cycleRun(sleepTime time.Duration) {
 	// start fping
 	ctx, cancel := context.WithTimeout(context.Background(), w.spec.period)
 	defer cancel()
-	fmt.Println("start fping: ", fpingArgs)
+	slog.Debug("starting fping", "args", fpingArgs)
 	cmd := exec.CommandContext(ctx, opts.Fping, fpingArgs...)
 	var outbuf, errbuf bytes.Buffer
 	cmd.Stdout = &outbuf
@@ -107,7 +108,7 @@ func (w *Worker) cycleRun(sleepTime time.Duration) {
 		// exit 1 if some hosts were unreachable
 		// exit 2 if any IP addresses were not found,
 		if ws.ExitStatus() != 1 && ws.ExitStatus() != 2 {
-			fmt.Printf("fping error (exit: %d)", ws.ExitStatus())
+			slog.Error("fping exited with error", "exit_code", ws.ExitStatus(), "stderr", strings.TrimSpace(errbuf.String()))
 			return
 		}
 	}
@@ -121,7 +122,7 @@ func (w *Worker) addResults(fpingOutput string) {
 		// Split host and results
 		text := strings.SplitN(scanner.Text(), " : ", 2)
 		if len(text) != 2 {
-			log.Println("Error parsing fping output: ", scanner.Text())
+			slog.Warn("fping diagnostic", "line", scanner.Text())
 			continue
 		}
 
@@ -129,14 +130,14 @@ func (w *Worker) addResults(fpingOutput string) {
 		host := TargetSpec{host: strings.TrimSpace(text[0])}
 		t, ok := w.targets[host]
 		if !ok {
-			log.Println("Error: fping result for unknown target: ", text[0])
+			slog.Warn("fping result for unknown target", "host", host.host)
 			continue
 		}
 
 		// Parse results
 		measurements, err := ParseMeasurements(text[1])
 		if err != nil {
-			log.Println("Error parsing fping output: ", text[1])
+			slog.Warn("error parsing fping measurements", "host", host.host, "values", text[1], "err", err)
 			continue
 		}
 

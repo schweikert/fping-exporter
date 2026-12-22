@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"sync"
 
@@ -20,11 +20,11 @@ type Target struct {
 func NewTarget(ts TargetSpec) *Target {
 	t := Target{
 		spec:     ts,
-		registry: prometheus.NewRegistry()}
+		registry: prometheus.NewRegistry(),
+	}
 
-	log.Println("new target:", ts.host)
+	slog.Info("registered new target", "host", ts.host)
 
-	//prometheus.WrapRegistererWith(prometheus.Labels{"zone": "aaa"}, t.registry).MustRegister(t)
 	t.registry.MustRegister(&t)
 
 	return &t
