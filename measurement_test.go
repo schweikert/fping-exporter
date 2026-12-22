@@ -26,6 +26,11 @@ func TestParseMeasurements(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "whitespace only",
+			input:   "   \t  ",
+			wantErr: true,
+		},
+		{
 			name:    "non-numeric token",
 			input:   "10.0 abc 20.0",
 			wantErr: true,
@@ -87,6 +92,15 @@ func TestParseMeasurements(t *testing.T) {
 			wantStr:  "- - -",
 		},
 		{
+			name:     "arbitrary horizontal whitespace",
+			input:    "  50.2\t\t30.1   -  40  ",
+			wantSent: 4,
+			wantLost: 1,
+			wantRTT:  3,
+			wantSum:  0.1203,
+			wantStr:  "30.100 40.000 50.200 -",
+		},
+		{
 			name:     "zero RTT allowed",
 			input:    "0.0 0.05",
 			wantSent: 2,
@@ -128,6 +142,15 @@ func TestParseMeasurements(t *testing.T) {
 	}
 }
 
+func BenchmarkParseMeasurements(b *testing.B) {
+	line := "12.34 11.98 13.01 - 12.45 12.11 11.89 12.67 12.22 12.05 13.44 12.31 12.09 - 12.56 12.18 12.03 12.74 12.28 12.15"
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ParseMeasurements(line); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 func TestLen(t *testing.T) {
 	testInput := "50.2 30.1 - 40"
 	m, err := ParseMeasurements(testInput)
