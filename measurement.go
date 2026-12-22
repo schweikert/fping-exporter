@@ -118,11 +118,13 @@ func (m Measurements) String() string {
 	return str.String()
 }
 
-func (m Measurements) GetSentCount() int {
+// SentCount returns the total number of probes sent in the cycle (received + lost).
+func (m Measurements) SentCount() int {
 	return len(m.lost)
 }
 
-func (m Measurements) GetLostCount() int {
+// LostCount returns the number of probes that did not receive a reply.
+func (m Measurements) LostCount() int {
 	var count int
 	for _, val := range m.lost {
 		if val {
@@ -132,7 +134,8 @@ func (m Measurements) GetLostCount() int {
 	return count
 }
 
-func (m Measurements) GetRTTSum() float64 {
+// RTTSum returns the sum of all received round-trip times in seconds.
+func (m Measurements) RTTSum() float64 {
 	var sum float64
 	for i, val := range m.rtt {
 		if !m.lost[i] {
@@ -142,7 +145,8 @@ func (m Measurements) GetRTTSum() float64 {
 	return sum
 }
 
-func (m Measurements) GetRTTCount() int {
+// RTTCount returns the number of probes with a measured round-trip time.
+func (m Measurements) RTTCount() int {
 	var count int
 	for _, val := range m.lost {
 		if !val {
