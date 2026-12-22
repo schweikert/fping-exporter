@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateHost(t *testing.T) {
@@ -250,8 +252,19 @@ func TestRunExitCodes(t *testing.T) {
 	}
 }
 
+type stubProber struct{}
+
+func (stubProber) Probe(ctx context.Context, spec WorkerSpec, hosts []string) (fpingOutput, error) {
+	return fpingOutput{hosts: make(map[string]Measurements)}, nil
+}
+
 func TestHTTPHandlers(t *testing.T) {
-	mux := newServeMux()
+	tm := NewTargetMap(TargetMapConfig{
+		Period:       60 * time.Second,
+		Count:        3,
+		InitialDelay: time.Hour,
+	}, stubProber{}, slog.New(slog.DiscardHandler))
+	mux := newServeMux(tm)
 
 	t.Run("landing page", func(t *testing.T) {
 		rec := httptest.NewRecorder()

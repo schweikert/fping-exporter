@@ -62,28 +62,22 @@ func TestParseFpingOutput(t *testing.T) {
 }
 
 func TestNormalizeWorkerSpec(t *testing.T) {
-	origCount := opts.Count
-	opts.Count = 20
-	t.Cleanup(func() { opts.Count = origCount })
-
-	slow := normalizeWorkerSpec(WorkerSpec{period: 60 * time.Second})
+	slow := normalizeWorkerSpec(WorkerSpec{period: 60 * time.Second}, 20)
 	if slow.count != 20 || slow.minWait != defaultMinWait {
 		t.Errorf("60s spec = %+v, want count=20 minWait=%d", slow, defaultMinWait)
 	}
 
-	fast := normalizeWorkerSpec(WorkerSpec{period: 10 * time.Second})
+	fast := normalizeWorkerSpec(WorkerSpec{period: 10 * time.Second}, 20)
 	if fast.count != 20 || fast.minWait != 1 {
 		t.Errorf("10s spec = %+v, want count=20 minWait=1", fast)
 	}
 }
 
 func TestWorkerConcurrentTargetRegistrationAndResults(t *testing.T) {
-	origLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.DiscardHandler))
-	t.Cleanup(func() { slog.SetDefault(origLogger) })
-
+	discard := slog.New(slog.DiscardHandler)
 	w := &Worker{
 		spec:    WorkerSpec{period: 60 * time.Second, count: 3, minWait: 10},
+		logger:  discard,
 		targets: make(map[TargetSpec]*Target),
 	}
 

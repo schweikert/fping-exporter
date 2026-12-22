@@ -25,9 +25,9 @@ type WorkerSpec struct {
 
 // normalizeWorkerSpec fills default count and minWait values so the WorkerSpec
 // used as a map key in TargetMap is identical to the spec stored on Worker.
-func normalizeWorkerSpec(spec WorkerSpec) WorkerSpec {
+func normalizeWorkerSpec(spec WorkerSpec, defaultCount uint) WorkerSpec {
 	if spec.count == 0 {
-		spec.count = opts.Count
+		spec.count = defaultCount
 	}
 	if spec.minWait == 0 {
 		spec.minWait = defaultMinWait
@@ -41,27 +41,33 @@ func normalizeWorkerSpec(spec WorkerSpec) WorkerSpec {
 }
 
 type Worker struct {
-	mu      sync.RWMutex
 	spec    WorkerSpec
 	prober  Prober
+	logger  *slog.Logger
+	mu      sync.RWMutex
 	targets map[TargetSpec]*Target
 }
 
-func NewWorker(spec WorkerSpec) *Worker {
-	spec = normalizeWorkerSpec(spec)
-	slog.Info("starting worker", "period", spec.period, "count", spec.count, "min_wait_ms", spec.minWait)
+func NewWorker(spec WorkerSpec, initialDelay time.Duration, prober Prober, logger *slog.Logger) *Worker {
+	if prober == nil {
+		panic("exporter: nil prober")
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	spec = normalizeWorkerSpec(spec, 20)
+	logger.Info("starting worker", "period", spec.period, "count", spec.count, "min_wait_ms", spec.minWait)
 
 	w := &Worker{
 		spec:    spec,
-		prober:  &ExecRunner{binaryPath: opts.Fping},
+		prober:  prober,
+		logger:  logger,
 		targets: make(map[TargetSpec]*Target),
 	}
 
-	// TODO: reject if period too small (i.e. < 2 seconds)
-
 	// Wait briefly before the first cycle so the initial burst of Prometheus
 	// scrapes registers targets together into one batched fping run.
-	go w.cycleRun(startDelayMilliseconds * time.Millisecond)
+	go w.cycleRun(initialDelay)
 
 	return w
 }
@@ -80,14 +86,14 @@ func (w *Worker) GetWorkerTarget(ts TargetSpec) *Target {
 	defer w.mu.Unlock()
 	t, ok = w.targets[ts]
 	if !ok {
-		t = NewTarget(ts)
+		t = NewTarget(ts, w.logger)
 		w.targets[ts] = t
 	}
 	return t
 }
 
-// snapshotTargets copies the current target list under a read lock so fping
-// execution never races with concurrent /probe target registrations.
+// snapshotTargets copies the current target list under a read lock so probing
+// never races with concurrent /probe target registrations.
 func (w *Worker) snapshotTargets() []*Target {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -121,10 +127,10 @@ func (w *Worker) cycleRun(sleepTime time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), w.spec.period)
 	defer cancel()
 
-	slog.Debug("starting probe cycle", "targets", len(hosts))
+	w.logger.Debug("starting probe cycle", "targets", len(hosts))
 	out, err := w.prober.Probe(ctx, w.spec, hosts)
 	if err != nil {
-		slog.Error("probe cycle failed", "err", err)
+		w.logger.Error("probe cycle failed", "err", err)
 		return
 	}
 
@@ -188,7 +194,7 @@ func parseFpingOutput(r io.Reader) (fpingOutput, error) {
 
 func (w *Worker) applyOutput(parsed fpingOutput) {
 	for _, diag := range parsed.diagnostics {
-		slog.Warn("fping diagnostic", "line", diag)
+		w.logger.Warn("fping diagnostic", "line", diag)
 	}
 
 	for host, measurements := range parsed.hosts {
@@ -196,7 +202,7 @@ func (w *Worker) applyOutput(parsed fpingOutput) {
 		t, ok := w.targets[TargetSpec{host: host}]
 		w.mu.RUnlock()
 		if !ok {
-			slog.Warn("fping result for unknown target", "host", host)
+			w.logger.Warn("fping result for unknown target", "host", host)
 			continue
 		}
 		t.AddMeasurements(measurements)
