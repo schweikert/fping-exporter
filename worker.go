@@ -26,49 +26,78 @@ type WorkerSpec struct {
 	minWait uint
 }
 
+// normalizeWorkerSpec fills default count and minWait values so the WorkerSpec
+// used as a map key in TargetMap is identical to the spec stored on Worker.
+func normalizeWorkerSpec(spec WorkerSpec) WorkerSpec {
+	if spec.count == 0 {
+		spec.count = opts.Count
+	}
+	if spec.minWait == 0 {
+		spec.minWait = defaultMinWait
+		// Shorten the inter-packet interval for short scrape periods so
+		// multi-target bursts still fit within the cycle budget.
+		if spec.period < 15*time.Second {
+			spec.minWait = 1
+		}
+	}
+	return spec
+}
+
 type Worker struct {
-	sync.Mutex
+	mu      sync.RWMutex
 	spec    WorkerSpec
 	targets map[TargetSpec]*Target
 }
 
 func NewWorker(spec WorkerSpec) *Worker {
-	// initialize defaults
-	spec.count = opts.Count
-	spec.minWait = defaultMinWait
-
-	// if the period is very short, shorten as well minWait
-	if spec.period < 15*time.Second {
-		spec.minWait = 1
-	}
-
+	spec = normalizeWorkerSpec(spec)
 	slog.Info("starting worker", "period", spec.period, "count", spec.count, "min_wait_ms", spec.minWait)
 
-	// create Worker
-	w := Worker{
+	w := &Worker{
 		spec:    spec,
 		targets: make(map[TargetSpec]*Target),
 	}
 
 	// TODO: reject if period too small (i.e. < 2 seconds)
 
-	// start main loop
+	// Wait briefly before the first cycle so the initial burst of Prometheus
+	// scrapes registers targets together into one batched fping run.
 	go w.cycleRun(startDelayMilliseconds * time.Millisecond)
 
-	return &w
+	return w
 }
 
 func (w *Worker) GetWorkerTarget(ts TargetSpec) *Target {
 	// TODO: delete unused targets (i.e. if not called for more than 2 periods or so)
 
-	w.Lock()
-	defer w.Unlock()
+	w.mu.RLock()
 	t, ok := w.targets[ts]
+	w.mu.RUnlock()
+	if ok {
+		return t
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t, ok = w.targets[ts]
 	if !ok {
 		t = NewTarget(ts)
 		w.targets[ts] = t
 	}
 	return t
+}
+
+// snapshotTargets copies the current target list under a read lock so fping
+// execution never races with concurrent /probe target registrations.
+func (w *Worker) snapshotTargets() []*Target {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	targets := make([]*Target, 0, len(w.targets))
+	for _, t := range w.targets {
+		targets = append(targets, t)
+	}
+	return targets
 }
 
 func (w *Worker) cycleRun(sleepTime time.Duration) {
@@ -80,7 +109,14 @@ func (w *Worker) cycleRun(sleepTime time.Duration) {
 	// schedule the next run
 	go w.cycleRun(w.spec.period)
 
-	// prepare fping arguments
+	targets := w.snapshotTargets()
+	if len(targets) == 0 {
+		return
+	}
+
+	// Budget 50% of the period across `count` rounds (`period * 500ms / count`)
+	// so all rounds plus final probe timeout and DNS lookups finish well before
+	// the next scrape.
 	fpingArgs := []string{
 		"-q", // quiet
 		"-p", // period
@@ -90,7 +126,7 @@ func (w *Worker) cycleRun(sleepTime time.Duration) {
 		"-i", // min-wait
 		strconv.FormatUint(uint64(w.spec.minWait), 10),
 	}
-	for _, t := range w.targets {
+	for _, t := range targets {
 		fpingArgs = append(fpingArgs, t.spec.host)
 	}
 
@@ -128,7 +164,9 @@ func (w *Worker) addResults(fpingOutput string) {
 
 		// Find target
 		host := TargetSpec{host: strings.TrimSpace(text[0])}
+		w.mu.RLock()
 		t, ok := w.targets[host]
+		w.mu.RUnlock()
 		if !ok {
 			slog.Warn("fping result for unknown target", "host", host.host)
 			continue

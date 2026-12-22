@@ -9,9 +9,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// Target is the internal state about a target
+// Target holds the latest probe state and per-target Prometheus registry for a
+// single monitored host.
 type Target struct {
-	sync.Mutex
+	mu           sync.RWMutex
 	spec         TargetSpec
 	registry     *prometheus.Registry
 	measurements *Measurements
@@ -63,14 +64,14 @@ var (
 )
 
 func (t *Target) AddMeasurements(m Measurements) {
-	t.Lock()
+	t.mu.Lock()
 	t.measurements = &m
-	t.Unlock()
+	t.mu.Unlock()
 }
 
 func (t *Target) Collect(ch chan<- prometheus.Metric) {
-	t.Lock()
-	defer t.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 
 	if t.measurements == nil {
 		return
