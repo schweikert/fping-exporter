@@ -1,8 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"flag"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -45,6 +51,239 @@ func TestValidateHost(t *testing.T) {
 				t.Fatalf("validateHost(%q) unexpected error: %v", tc.input, err)
 			}
 		})
+	}
+}
+
+func TestResolveBinary(t *testing.T) {
+	dir := t.TempDir()
+
+	execFile := filepath.Join(dir, "fping")
+	if err := os.WriteFile(execFile, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonExecFile := filepath.Join(dir, "not-exec")
+	if err := os.WriteFile(nonExecFile, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := resolveBinary(execFile)
+	if err != nil {
+		t.Fatalf("resolveBinary(%q) unexpected error: %v", execFile, err)
+	}
+	if got != execFile {
+		t.Errorf("resolveBinary(%q) = %q, want %q", execFile, got, execFile)
+	}
+
+	if _, err := resolveBinary(nonExecFile); err == nil {
+		t.Error("resolveBinary on non-executable file succeeded, want error")
+	}
+	if _, err := resolveBinary(dir); err == nil {
+		t.Error("resolveBinary on directory succeeded, want error")
+	}
+	if _, err := resolveBinary(filepath.Join(dir, "missing")); err == nil {
+		t.Error("resolveBinary on missing path succeeded, want error")
+	}
+	if _, err := resolveBinary(""); err == nil {
+		t.Error("resolveBinary on empty path succeeded, want error")
+	}
+	if _, err := resolveBinary("nonexistent-fping-bin"); err == nil {
+		t.Error("resolveBinary on missing bare binary name succeeded, want error")
+	}
+}
+
+func TestParseConfig(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		wantErr  bool
+		wantHelp bool
+		check    func(t *testing.T, cfg cliConfig)
+	}{
+		{
+			name: "defaults",
+			args: nil,
+			check: func(t *testing.T, cfg cliConfig) {
+				if cfg.Listen != ":9605" || cfg.Period != 60 || cfg.Fping != "fping" || cfg.Count != 20 || cfg.LogLevel != slog.LevelInfo {
+					t.Errorf("unexpected defaults: %+v", cfg)
+				}
+			},
+		},
+		{
+			name: "short flags",
+			args: []string{"-l", "127.0.0.1:9999", "-p", "30", "-f", "/usr/sbin/fping", "-c", "10"},
+			check: func(t *testing.T, cfg cliConfig) {
+				if cfg.Listen != "127.0.0.1:9999" || cfg.Period != 30 || cfg.Fping != "/usr/sbin/fping" || cfg.Count != 10 {
+					t.Errorf("unexpected cfg: %+v", cfg)
+				}
+			},
+		},
+		{
+			name: "long flags",
+			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--log-level=debug"},
+			check: func(t *testing.T, cfg cliConfig) {
+				if cfg.Listen != ":9100" || cfg.Period != 10 || cfg.Fping != "/usr/local/bin/fping" || cfg.Count != 5 || cfg.LogLevel != slog.LevelDebug {
+					t.Errorf("unexpected cfg: %+v", cfg)
+				}
+			},
+		},
+		{
+			name: "version flag",
+			args: []string{"--version"},
+			check: func(t *testing.T, cfg cliConfig) {
+				if !cfg.Version {
+					t.Error("expected Version=true")
+				}
+			},
+		},
+		{
+			name:     "help flag",
+			args:     []string{"-h"},
+			wantErr:  true,
+			wantHelp: true,
+		},
+		{
+			name:    "unknown flag",
+			args:    []string{"--does-not-exist"},
+			wantErr: true,
+		},
+		{
+			name:    "unexpected positional arg",
+			args:    []string{"extra-arg"},
+			wantErr: true,
+		},
+		{
+			name:    "period too small",
+			args:    []string{"-p", "1"},
+			wantErr: true,
+		},
+		{
+			name:    "period too large",
+			args:    []string{"-p", "86401"},
+			wantErr: true,
+		},
+		{
+			name:    "count zero",
+			args:    []string{"-c", "0"},
+			wantErr: true,
+		},
+		{
+			name: "count at max",
+			args: []string{"-p", "30", "-c", "1000"},
+			check: func(t *testing.T, cfg cliConfig) {
+				if cfg.Count != 1000 {
+					t.Errorf("Count = %d, want 1000", cfg.Count)
+				}
+			},
+		},
+		{
+			name:    "count too large",
+			args:    []string{"-p", "86400", "-c", "1001"},
+			wantErr: true,
+		},
+		{
+			name:    "per-host interval below 10ms",
+			args:    []string{"-p", "2", "-c", "200"},
+			wantErr: true,
+		},
+		{
+			name:    "empty listen address",
+			args:    []string{"--listen", ""},
+			wantErr: true,
+		},
+		{
+			name: "warn and error log levels",
+			args: []string{"--log-level", "warn"},
+			check: func(t *testing.T, cfg cliConfig) {
+				if cfg.LogLevel != slog.LevelWarn {
+					t.Errorf("LogLevel = %v, want warn", cfg.LogLevel)
+				}
+				if lvl, err := parseLogLevel("error"); err != nil || lvl != slog.LevelError {
+					t.Errorf("parseLogLevel(\"error\") = (%v, %v), want (error, nil)", lvl, err)
+				}
+			},
+		},
+		{
+			name:    "invalid log level",
+			args:    []string{"--log-level", "verbose"},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			cfg, err := parseConfig(tc.args, &stderr)
+			if tc.wantHelp {
+				if !errors.Is(err, flag.ErrHelp) {
+					t.Fatalf("err = %v, want flag.ErrHelp", err)
+				}
+				return
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseConfig(%v) = %+v, want error", tc.args, cfg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseConfig(%v) unexpected error: %v", tc.args, err)
+			}
+			if tc.check != nil {
+				tc.check(t, cfg)
+			}
+		})
+	}
+}
+
+func TestRunExitCodes(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"--version"}, &stdout, &stderr); code != 0 {
+		t.Errorf("--version exit code = %d, want 0", code)
+	}
+	if !strings.Contains(stdout.String(), "fping-exporter") {
+		t.Errorf("--version output = %q, want fping-exporter banner", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--help"}, &stdout, &stderr); code != 0 {
+		t.Errorf("--help exit code = %d, want 0", code)
+	}
+	if !strings.Contains(stderr.String(), "Usage: fping-exporter") {
+		t.Errorf("--help stderr = %q, want usage text", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--does-not-exist"}, &stdout, &stderr); code != 2 {
+		t.Errorf("unknown flag exit code = %d, want 2", code)
+	}
+	if got := strings.Count(stderr.String(), "does-not-exist"); got != 1 {
+		t.Errorf("unknown flag stderr mentioned flag %d times, want 1: %q", got, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"unexpected-positional"}, &stdout, &stderr); code != 2 {
+		t.Errorf("positional arg exit code = %d, want 2", code)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--fping", "/nonexistent/path/to/fping"}, &stdout, &stderr); code != 1 {
+		t.Errorf("missing fping exit code = %d, want 1", code)
+	}
+
+	dir := t.TempDir()
+	fakeFping := filepath.Join(dir, "fping")
+	if err := os.WriteFile(fakeFping, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--fping", fakeFping, "--listen", "127.0.0.1:99999"}, &stdout, &stderr); code != 1 {
+		t.Errorf("invalid listen port exit code = %d, want 1", code)
 	}
 }
 
