@@ -3,15 +3,19 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
+	// defaultBatchSize is the default maximum number of targets per fping call.
+	defaultBatchSize       = 100
 	startDelayMilliseconds = 1000
 )
 
@@ -27,6 +31,7 @@ type ProbeManagerConfig struct {
 	Period       time.Duration
 	Count        uint
 	PingInterval time.Duration
+	BatchSize    int
 	InitialDelay time.Duration
 }
 
@@ -68,6 +73,11 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 	} else {
 		cfg.PingInterval = cfg.PingInterval.Truncate(time.Millisecond)
 	}
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = defaultBatchSize
+	}
+	// Clamp BatchSize so N * 1ms (fping's non-root -i floor) never stretches -p.
+	cfg.BatchSize = int(min(int64(cfg.BatchSize), max(1, cfg.PingInterval.Milliseconds())))
 	if cfg.InitialDelay == 0 {
 		cfg.InitialDelay = startDelayMilliseconds * time.Millisecond
 	}
@@ -111,6 +121,7 @@ func (m *ProbeManager) Target(host string) *Target {
 			"period", m.params.period,
 			"count", m.params.count,
 			"ping_interval", m.params.pingInterval,
+			"batch_size", m.cfg.BatchSize,
 		)
 		m.wg.Add(1)
 		go func() {
@@ -180,7 +191,7 @@ func (m *ProbeManager) snapshotTargets() []*Target {
 
 // --- Cycle Execution ---
 
-// runCycle snapshots registered targets and runs one batched probe cycle.
+// runCycle snapshots registered targets and probes them concurrently in batches.
 func (m *ProbeManager) runCycle(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -190,25 +201,37 @@ func (m *ProbeManager) runCycle(ctx context.Context) {
 		return
 	}
 
-	// Cap each cycle at 90% of the period so probe execution finishes well
-	// before the next tick.
+	// Share one cycle-wide deadline (90% of period) across all batches so
+	// probe execution finishes well before the next tick.
 	cycleTimeout := 9 * m.params.period / 10
 	cycleCtx, cancel := context.WithTimeout(ctx, cycleTimeout)
 	defer cancel()
 
-	hosts := make([]string, len(targets))
-	for i, t := range targets {
+	var wg sync.WaitGroup
+	for batch := range slices.Chunk(targets, m.cfg.BatchSize) {
+		wg.Go(func() {
+			m.runBatch(cycleCtx, batch)
+		})
+	}
+	wg.Wait()
+}
+
+// runBatch probes batch under ctx (the 90%-of-period cycle deadline) and
+// records parsed measurements, suppressing errors when canceled on shutdown.
+func (m *ProbeManager) runBatch(ctx context.Context, batch []*Target) {
+	hosts := make([]string, len(batch))
+	for i, t := range batch {
 		hosts[i] = t.host
 	}
 
-	m.logger.Debug("starting probe cycle", "targets", len(hosts))
-	out, err := m.prober.Probe(cycleCtx, m.params, hosts)
-	// Never log spurious errors when shutting down cleanly.
-	if ctx.Err() != nil {
+	m.logger.Debug("starting probe batch", "targets", len(hosts))
+	out, err := m.prober.Probe(ctx, m.params, hosts)
+	// Never log spurious errors when shutting down or canceled by caller.
+	if m.ctx.Err() != nil || errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
 	if err != nil {
-		m.logger.Error("probe cycle failed", "targets", len(hosts), "err", err)
+		m.logger.Error("probe batch failed", "targets", len(hosts), "err", err)
 		return
 	}
 
