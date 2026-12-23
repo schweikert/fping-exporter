@@ -43,6 +43,7 @@ type cliConfig struct {
 	Count        uint
 	PingInterval time.Duration
 	BatchSize    int
+	TargetTTL    time.Duration
 	LogLevel     slog.Level
 	Version      bool
 }
@@ -118,6 +119,7 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.UintVar(&cfg.Count, "count", cfg.Count, "Number of pings to send each period (`N`)")
 	fs.DurationVar(&cfg.PingInterval, "ping-interval", 0, "Interval between pings to a target, >= 10ms (default min(period/2/count, 1s))")
 	fs.IntVar(&cfg.BatchSize, "batch-size", cfg.BatchSize, "Maximum targets per fping invocation (`N`)")
+	fs.DurationVar(&cfg.TargetTTL, "target-ttl", 0, "Evict targets idle longer than duration (default 3 * period)")
 	fs.StringVar(&logLevelStr, "log-level", logLevelStr, "Log level (`debug|info|warn|error`)")
 	fs.BoolVar(&cfg.Version, "version", false, "Show version and exit")
 
@@ -129,6 +131,7 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 		_, _ = fmt.Fprintf(stderr, "  -c, --count N              Number of pings per period, 1..%d (default 20)\n", maxCount)
 		_, _ = fmt.Fprintf(stderr, "      --ping-interval DUR    Interval between pings to a target, >= 10ms (default min(period/2/count, 1s))\n")
 		_, _ = fmt.Fprintf(stderr, "      --batch-size N         Max targets per fping invocation, >= 1 (default %d)\n", defaultBatchSize)
+		_, _ = fmt.Fprintf(stderr, "      --target-ttl DUR       Idle duration before evicting unscraped targets (default 3 * period)\n")
 		_, _ = fmt.Fprintf(stderr, "      --log-level LEVEL      Log level: debug, info, warn, error (default %q)\n", "info")
 		_, _ = fmt.Fprintf(stderr, "      --version              Show version and exit\n")
 		_, _ = fmt.Fprintf(stderr, "  -h, --help                 Show this help message and exit\n")
@@ -165,14 +168,24 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 	if cfg.BatchSize < 1 {
 		return cfg, fmt.Errorf("invalid batch-size %d: must be >= 1", cfg.BatchSize)
 	}
-
 	pingIntervalSet := false
+	targetTTLSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "ping-interval" {
+		switch f.Name {
+		case "ping-interval":
 			pingIntervalSet = true
+		case "target-ttl":
+			targetTTLSet = true
 		}
 	})
+	if cfg.TargetTTL < 0 || (targetTTLSet && cfg.TargetTTL == 0) {
+		return cfg, fmt.Errorf("invalid target-ttl %v: must be positive", cfg.TargetTTL)
+	}
+
 	period := time.Duration(cfg.Period) * time.Second
+	if cfg.TargetTTL == 0 {
+		cfg.TargetTTL = 3 * period
+	}
 	if !pingIntervalSet {
 		cfg.PingInterval = defaultPingInterval(period, cfg.Count)
 	} else {
@@ -264,6 +277,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Count:        cfg.Count,
 		PingInterval: cfg.PingInterval,
 		BatchSize:    cfg.BatchSize,
+		TargetTTL:    cfg.TargetTTL,
 	}, runner, logger)
 	defer pm.Close()
 
@@ -286,6 +300,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"count", cfg.Count,
 		"ping_interval", cfg.PingInterval,
 		"batch_size", pm.cfg.BatchSize,
+		"target_ttl", cfg.TargetTTL,
 		"fping", runner.binaryPath,
 	)
 

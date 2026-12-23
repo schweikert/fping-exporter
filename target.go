@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"math"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -12,13 +14,14 @@ import (
 // Target holds the latest probe state and per-target Prometheus registry for a
 // single monitored host.
 type Target struct {
-	mu           sync.RWMutex
-	host         string
-	registry     *prometheus.Registry
-	measurements *Measurements
+	mu              sync.RWMutex
+	host            string
+	registry        *prometheus.Registry
+	measurements    *Measurements
+	lastScrapedNano atomic.Int64
 }
 
-func NewTarget(host string, logger *slog.Logger) *Target {
+func NewTarget(host string, now time.Time, logger *slog.Logger) *Target {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -26,12 +29,29 @@ func NewTarget(host string, logger *slog.Logger) *Target {
 		host:     host,
 		registry: prometheus.NewRegistry(),
 	}
+	t.lastScrapedNano.Store(now.UnixNano())
 
 	logger.Info("registered new target", "host", host)
 
 	t.registry.MustRegister(&t)
 
 	return &t
+}
+
+// Touch records the timestamp of the most recent scrape for idle TTL tracking.
+func (t *Target) Touch(now time.Time) {
+	ns := now.UnixNano()
+	for {
+		prev := t.lastScrapedNano.Load()
+		if ns <= prev || t.lastScrapedNano.CompareAndSwap(prev, ns) {
+			return
+		}
+	}
+}
+
+// LastScraped returns the timestamp of the most recent scrape for this target.
+func (t *Target) LastScraped() time.Time {
+	return time.Unix(0, t.lastScrapedNano.Load())
 }
 
 var (

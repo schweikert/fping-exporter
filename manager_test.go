@@ -275,6 +275,7 @@ func TestProbeManagerTickerRunsMultipleCycles(t *testing.T) {
 	pm := NewProbeManager(ProbeManagerConfig{
 		Period:       20 * time.Millisecond,
 		Count:        2,
+		TargetTTL:    time.Minute,
 		InitialDelay: 5 * time.Millisecond,
 	}, prober, slog.New(slog.DiscardHandler))
 	t.Cleanup(pm.Close)
@@ -286,10 +287,22 @@ func TestProbeManagerTickerRunsMultipleCycles(t *testing.T) {
 	}
 }
 
+func managerTargets(m *ProbeManager) []*Target {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	targets := make([]*Target, 0, len(m.targets))
+	for _, t := range m.targets {
+		targets = append(targets, t)
+	}
+	return targets
+}
+
 func TestProbeManagerConcurrentTargetRegistrationAndResults(t *testing.T) {
 	pm := NewProbeManager(ProbeManagerConfig{
 		Period:       60 * time.Second,
 		Count:        3,
+		TargetTTL:    3 * 60 * time.Second,
 		InitialDelay: time.Hour,
 	}, &fakeProber{}, slog.New(slog.DiscardHandler))
 	t.Cleanup(pm.Close)
@@ -320,7 +333,84 @@ func TestProbeManagerConcurrentTargetRegistrationAndResults(t *testing.T) {
 
 	wg.Wait()
 
-	if got := len(pm.snapshotTargets()); got != 200 {
-		t.Fatalf("snapshotTargets() len = %d, want 200", got)
+	if got := len(managerTargets(pm)); got != 200 {
+		t.Fatalf("managerTargets() len = %d, want 200", got)
+	}
+}
+
+func TestProbeManagerIdleTargetTTLEviction(t *testing.T) {
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	prober := &fakeProber{}
+	pm := NewProbeManager(ProbeManagerConfig{
+		Period:       time.Minute,
+		Count:        3,
+		BatchSize:    defaultBatchSize,
+		TargetTTL:    3 * time.Minute,
+		InitialDelay: time.Hour,
+		Now:          nowFn,
+	}, prober, slog.New(slog.DiscardHandler))
+	t.Cleanup(pm.Close)
+
+	// Register two targets at t0.
+	pm.Target("keep.example")
+	pm.Target("stale.example")
+
+	// Advance 2m and re-scrape only keep.example.
+	advance(2 * time.Minute)
+	pm.Target("keep.example")
+
+	// Advance another 2m (total 4m > 3m TTL for stale.example, 2m <= 3m for keep.example).
+	advance(2 * time.Minute)
+	pm.runCycle(context.Background())
+
+	prober.mu.Lock()
+	if len(prober.calls) != 1 || !slices.Equal(prober.calls[0].hosts, []string{"keep.example"}) {
+		t.Fatalf("after first eviction, probe calls = %+v, want single call for [keep.example]", prober.calls)
+	}
+	prober.mu.Unlock()
+
+	if snap := managerTargets(pm); len(snap) != 1 || snap[0].host != "keep.example" {
+		t.Fatalf("remaining targets = %d, want only keep.example", len(snap))
+	}
+
+	// Advance past keep.example's TTL too; cycle must evict it and skip Probe completely.
+	advance(4 * time.Minute)
+	pm.runCycle(context.Background())
+
+	prober.mu.Lock()
+	callCount := len(prober.calls)
+	prober.mu.Unlock()
+	if callCount != 1 {
+		t.Fatalf("prober call count = %d, want 1 (Probe must be skipped when 0 active targets remain)", callCount)
+	}
+	if snap := managerTargets(pm); len(snap) != 0 {
+		t.Fatalf("remaining targets = %d, want 0", len(snap))
+	}
+
+	// Verify NewProbeManager wires custom Now and defaults TargetTTL to 3 * Period.
+	pm2 := NewProbeManager(ProbeManagerConfig{
+		Period:       30 * time.Second,
+		InitialDelay: time.Hour,
+		Now:          nowFn,
+	}, &fakeProber{}, slog.New(slog.DiscardHandler))
+	t.Cleanup(pm2.Close)
+	if pm2.cfg.TargetTTL != 90*time.Second {
+		t.Errorf("default TargetTTL = %v, want %v", pm2.cfg.TargetTTL, 90*time.Second)
+	}
+	tgt := pm2.Target("clock.example")
+	if got := tgt.LastScraped(); !got.Equal(nowFn()) {
+		t.Errorf("target LastScraped() = %v, want injected clock %v", got, nowFn())
 	}
 }

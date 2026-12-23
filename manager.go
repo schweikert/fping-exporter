@@ -32,7 +32,9 @@ type ProbeManagerConfig struct {
 	Count        uint
 	PingInterval time.Duration
 	BatchSize    int
+	TargetTTL    time.Duration
 	InitialDelay time.Duration
+	Now          func() time.Time
 }
 
 // ProbeManager owns registered targets and probes them periodically in
@@ -78,8 +80,14 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 	}
 	// Clamp BatchSize so N * 1ms (fping's non-root -i floor) never stretches -p.
 	cfg.BatchSize = int(min(int64(cfg.BatchSize), max(1, cfg.PingInterval.Milliseconds())))
+	if cfg.TargetTTL == 0 {
+		cfg.TargetTTL = 3 * cfg.Period
+	}
 	if cfg.InitialDelay == 0 {
 		cfg.InitialDelay = startDelayMilliseconds * time.Millisecond
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ProbeManager{
@@ -97,12 +105,19 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 	}
 }
 
-// Target returns the Target for host, creating it on demand and lazily starting
-// the background probe loop on the first target registration.
+// Target returns the Target for host, touching its scrape timestamp under lock
+// and lazily starting the background probe loop on the first registration.
 func (m *ProbeManager) Target(host string) *Target {
+	now := m.cfg.Now()
+
 	m.mu.RLock()
 	started := m.started
 	t, ok := m.targets[host]
+	if ok {
+		// Touch under the read lock so evictAndSnapshot cannot acquire the
+		// write lock and evict t between the map lookup and Touch.
+		t.Touch(now)
+	}
 	m.mu.RUnlock()
 	if started && ok {
 		return t
@@ -110,8 +125,10 @@ func (m *ProbeManager) Target(host string) *Target {
 
 	m.mu.Lock()
 	t, ok = m.targets[host]
-	if !ok {
-		t = NewTarget(host, m.logger)
+	if ok {
+		t.Touch(now)
+	} else {
+		t = NewTarget(host, now, m.logger)
 		m.targets[host] = t
 	}
 	// Check m.closed and call wg.Add under m.mu before Close can reach wg.Wait.
@@ -122,6 +139,7 @@ func (m *ProbeManager) Target(host string) *Target {
 			"count", m.params.count,
 			"ping_interval", m.params.pingInterval,
 			"batch_size", m.cfg.BatchSize,
+			"target_ttl", m.cfg.TargetTTL,
 		)
 		m.wg.Add(1)
 		go func() {
@@ -176,17 +194,36 @@ func (m *ProbeManager) run() {
 	}
 }
 
-// snapshotTargets copies the current target list under a read lock so probing
-// never races with concurrent /probe target registrations.
-func (m *ProbeManager) snapshotTargets() []*Target {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+type evictedTarget struct {
+	host string
+	idle time.Duration
+}
 
-	targets := make([]*Target, 0, len(m.targets))
-	for _, t := range m.targets {
-		targets = append(targets, t)
+// evictAndSnapshot removes targets that have not been scraped within TargetTTL
+// and returns a local snapshot of the remaining active targets. The lock is
+// released before logging evictions or probing so scrapes never stall on I/O.
+func (m *ProbeManager) evictAndSnapshot(now time.Time) []*Target {
+	var evictedList []evictedTarget
+
+	m.mu.Lock()
+	active := make([]*Target, 0, len(m.targets))
+	for host, t := range m.targets {
+		if m.cfg.TargetTTL > 0 {
+			idle := now.Sub(t.LastScraped())
+			if idle > m.cfg.TargetTTL {
+				delete(m.targets, host)
+				evictedList = append(evictedList, evictedTarget{host: host, idle: idle})
+				continue
+			}
+		}
+		active = append(active, t)
 	}
-	return targets
+	m.mu.Unlock()
+
+	for _, ev := range evictedList {
+		m.logger.Info("evicted idle target", "host", ev.host, "idle", ev.idle)
+	}
+	return active
 }
 
 // --- Cycle Execution ---
@@ -196,7 +233,7 @@ func (m *ProbeManager) runCycle(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	targets := m.snapshotTargets()
+	targets := m.evictAndSnapshot(m.cfg.Now())
 	if len(targets) == 0 {
 		return
 	}
