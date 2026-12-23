@@ -39,20 +39,26 @@ type ProbeManagerConfig struct {
 	InitialDelay time.Duration
 }
 
-// ProbeManager owns registered targets and probes them periodically in
-// homogeneous fping batches.
+// ProbeManager owns registered targets and probes them periodically on a
+// context-managed ticker goroutine.
 type ProbeManager struct {
 	cfg    ProbeManagerConfig
 	params ProbeParams
 	prober Prober
 	logger *slog.Logger
 
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
 	mu      sync.RWMutex
 	started bool
+	closed  bool
 	targets map[string]*Target
 }
 
-// NewProbeManager creates a ProbeManager backed by prober with no global state.
+// NewProbeManager creates a ProbeManager backed by prober with explicit
+// lifecycle management. Call Close() on shutdown to stop the background loop.
 func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger) *ProbeManager {
 	if prober == nil {
 		panic("exporter: nil prober")
@@ -69,6 +75,7 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 	if cfg.InitialDelay == 0 {
 		cfg.InitialDelay = startDelayMilliseconds * time.Millisecond
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &ProbeManager{
 		cfg: cfg,
 		params: ProbeParams{
@@ -78,6 +85,8 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 		},
 		prober:  prober,
 		logger:  logger,
+		ctx:     ctx,
+		cancel:  cancel,
 		targets: make(map[string]*Target),
 	}
 }
@@ -99,15 +108,70 @@ func (m *ProbeManager) Target(host string) *Target {
 		t = NewTarget(host, m.logger)
 		m.targets[host] = t
 	}
-	if !m.started {
+	// Guard wg.Add under m.mu so Close() cannot call wg.Wait concurrently.
+	if !m.started && !m.closed {
 		m.started = true
-		m.logger.Info("starting probe manager", "period", m.params.period, "count", m.params.count, "min_wait_ms", m.params.minWait)
-		// Wait briefly before the first cycle so the initial burst of
-		// Prometheus scrapes registers targets together into one batched run.
-		go m.cycleRun(m.cfg.InitialDelay)
+		m.logger.Info("starting probe manager",
+			"period", m.params.period,
+			"count", m.params.count,
+			"min_wait_ms", m.params.minWait,
+		)
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.run(m.ctx)
+		}()
 	}
 	m.mu.Unlock()
 	return t
+}
+
+// Close cancels the probe loop context and waits for any in-flight probe cycle
+// to exit cleanly. Close is safe to call multiple times.
+func (m *ProbeManager) Close() {
+	m.mu.Lock()
+	m.closed = true
+	m.cancel()
+	m.mu.Unlock()
+
+	m.wg.Wait()
+}
+
+// run executes the periodic probe loop until ctx is canceled.
+// It waits InitialDelay before the first cycle so the initial burst of
+// Prometheus scrapes registers targets together into one batched fping run,
+// then starts the ticker before cycle #1 so cycle #2 aligns to t0 + period
+// rather than stalling by an extra cycle duration.
+func (m *ProbeManager) run(ctx context.Context) {
+	if m.cfg.InitialDelay > 0 {
+		timer := time.NewTimer(m.cfg.InitialDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+
+	ticker := time.NewTicker(m.params.period)
+	defer ticker.Stop()
+
+	m.runCycle(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.runCycle(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+	}
 }
 
 // snapshotTargets copies the current target list under a read lock so probing
@@ -123,34 +187,45 @@ func (m *ProbeManager) snapshotTargets() []*Target {
 	return targets
 }
 
-func (m *ProbeManager) cycleRun(sleepTime time.Duration) {
-	time.Sleep(sleepTime)
+// --- Cycle Execution ---
 
-	// schedule the next run
-	go m.cycleRun(m.params.period)
-
+func (m *ProbeManager) runCycle(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	targets := m.snapshotTargets()
 	if len(targets) == 0 {
 		return
 	}
 
-	hosts := make([]string, len(targets))
-	for i, t := range targets {
-		hosts[i] = t.host
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), m.params.period)
+	// Cap each cycle at 90% of the period so probe execution finishes well
+	// before the next tick.
+	cycleTimeout := 9 * m.params.period / 10
+	cycleCtx, cancel := context.WithTimeout(ctx, cycleTimeout)
 	defer cancel()
 
+	hosts := make([]string, len(targets))
+	byHost := make(map[string]*Target, len(targets))
+	for i, t := range targets {
+		hosts[i] = t.host
+		byHost[t.host] = t
+	}
+
 	m.logger.Debug("starting probe cycle", "targets", len(hosts))
-	out, err := m.prober.Probe(ctx, m.params, hosts)
+	out, err := m.prober.Probe(cycleCtx, m.params, hosts)
+	// Never log spurious errors when shutting down cleanly.
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
-		m.logger.Error("probe cycle failed", "err", err)
+		m.logger.Error("probe cycle failed", "targets", len(hosts), "err", err)
 		return
 	}
 
-	m.applyOutput(out)
+	m.applyOutput(byHost, out)
 }
+
+// --- Output Parsing ---
 
 // fpingOutput holds parsed per-host measurements and any non-measurement
 // diagnostic lines (for example DNS lookup errors) emitted on fping stderr.
@@ -207,15 +282,13 @@ func parseFpingOutput(r io.Reader) (fpingOutput, error) {
 	return out, nil
 }
 
-func (m *ProbeManager) applyOutput(parsed fpingOutput) {
+func (m *ProbeManager) applyOutput(byHost map[string]*Target, parsed fpingOutput) {
 	for _, diag := range parsed.diagnostics {
 		m.logger.Warn("fping diagnostic", "line", diag)
 	}
 
 	for host, measurements := range parsed.hosts {
-		m.mu.RLock()
-		t, ok := m.targets[host]
-		m.mu.RUnlock()
+		t, ok := byHost[host]
 		if !ok {
 			m.logger.Warn("fping result for unknown target", "host", host)
 			continue

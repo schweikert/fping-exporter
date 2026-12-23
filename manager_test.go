@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -8,6 +9,22 @@ import (
 	"testing"
 	"time"
 )
+
+type fakeProber struct {
+	fn func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error)
+}
+
+func (f *fakeProber) Probe(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+	if f.fn != nil {
+		return f.fn(ctx, params, hosts)
+	}
+	res := make(map[string]Measurements, len(hosts))
+	for _, h := range hosts {
+		m, _ := ParseMeasurements("10.0 20.0 30.0")
+		res[h] = m
+	}
+	return fpingOutput{hosts: res}, nil
+}
 
 func TestParseFpingOutput(t *testing.T) {
 	input := strings.Join([]string{
@@ -70,13 +87,107 @@ func TestDefaultMinWaitForPeriod(t *testing.T) {
 	}
 }
 
+func TestProbeManagerGracefulShutdownCancelsInFlightProbe(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+
+	prober := &fakeProber{
+		fn: func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return fpingOutput{}, ctx.Err()
+		},
+	}
+
+	pm := NewProbeManager(ProbeManagerConfig{
+		Period:       10 * time.Second,
+		Count:        3,
+		InitialDelay: 5 * time.Millisecond,
+	}, prober, slog.New(slog.DiscardHandler))
+
+	tgt := pm.Target("127.0.0.1")
+	// Seed a known measurement before shutdown to ensure shutdown does not clobber it.
+	m, _ := ParseMeasurements("5.0 6.0 7.0")
+	tgt.AddMeasurements(m)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probe cycle to start")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		pm.Close()
+		close(done)
+	}()
+
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() did not cancel in-flight Probe context")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() did not return promptly after canceling Probe")
+	}
+
+	// Second Close() must be a safe no-op.
+	pm.Close()
+
+	tgt.mu.RLock()
+	gotM := tgt.measurements
+	tgt.mu.RUnlock()
+	if gotM == nil || gotM.RTTCount() != 3 {
+		t.Errorf("shutdown altered target measurements: %+v", gotM)
+	}
+}
+
+func TestProbeManagerTickerRunsMultipleCycles(t *testing.T) {
+	cycles := make(chan struct{}, 4)
+	prober := &fakeProber{
+		fn: func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+			select {
+			case cycles <- struct{}{}:
+			default:
+			}
+			res := make(map[string]Measurements, len(hosts))
+			for _, h := range hosts {
+				m, _ := ParseMeasurements("1.0 2.0")
+				res[h] = m
+			}
+			return fpingOutput{hosts: res}, nil
+		},
+	}
+
+	pm := NewProbeManager(ProbeManagerConfig{
+		Period:       20 * time.Millisecond,
+		Count:        2,
+		InitialDelay: 5 * time.Millisecond,
+	}, prober, slog.New(slog.DiscardHandler))
+	t.Cleanup(pm.Close)
+
+	pm.Target("127.0.0.1")
+
+	for i := range 2 {
+		select {
+		case <-cycles:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for ticker cycle %d", i+1)
+		}
+	}
+}
+
 func TestProbeManagerConcurrentTargetRegistrationAndResults(t *testing.T) {
-	m := NewProbeManager(ProbeManagerConfig{
+	pm := NewProbeManager(ProbeManagerConfig{
 		Period:       60 * time.Second,
 		Count:        3,
 		InitialDelay: time.Hour,
-	}, stubProber{}, slog.New(slog.DiscardHandler))
-	m.started = true
+	}, &fakeProber{}, slog.New(slog.DiscardHandler))
+	t.Cleanup(pm.Close)
 
 	var wg sync.WaitGroup
 	// Concurrent target registration (simulating /probe scrapes).
@@ -86,35 +197,25 @@ func TestProbeManagerConcurrentTargetRegistrationAndResults(t *testing.T) {
 			defer wg.Done()
 			for i := range 50 {
 				host := fmt.Sprintf("host-%d-%d.example", id, i)
-				m.Target(host)
+				pm.Target(host)
 			}
 		}(g)
 	}
 
-	// Concurrent snapshotting and result updates (simulating cycleRun + applyOutput).
+	// Concurrent cycles (simulating ticker loop).
 	for range 2 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 50 {
-				snap := m.snapshotTargets()
-				var b strings.Builder
-				for _, tgt := range snap {
-					fmt.Fprintf(&b, "%s : 1.0 2.0 3.0\n", tgt.host)
-				}
-				parsed, err := parseFpingOutput(strings.NewReader(b.String()))
-				if err != nil {
-					t.Errorf("parseFpingOutput: %v", err)
-					return
-				}
-				m.applyOutput(parsed)
+			for range 10 {
+				pm.runCycle(context.Background())
 			}
 		}()
 	}
 
 	wg.Wait()
 
-	if got := len(m.snapshotTargets()); got != 200 {
+	if got := len(pm.snapshotTargets()); got != 200 {
 		t.Fatalf("snapshotTargets() len = %d, want 200", got)
 	}
 }
