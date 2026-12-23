@@ -4,13 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -130,21 +130,26 @@ func (w *Worker) cycleRun(sleepTime time.Duration) {
 		fpingArgs = append(fpingArgs, t.spec.host)
 	}
 
-	// start fping
 	ctx, cancel := context.WithTimeout(context.Background(), w.spec.period)
 	defer cancel()
 	slog.Debug("starting fping", "args", fpingArgs)
+
 	cmd := exec.CommandContext(ctx, opts.Fping, fpingArgs...)
 	var outbuf, errbuf bytes.Buffer
 	cmd.Stdout = &outbuf
 	cmd.Stderr = &errbuf
 	if err := cmd.Run(); err != nil {
-		exitErr := err.(*exec.ExitError)
-		ws := exitErr.Sys().(syscall.WaitStatus)
-		// exit 1 if some hosts were unreachable
-		// exit 2 if any IP addresses were not found,
-		if ws.ExitStatus() != 1 && ws.ExitStatus() != 2 {
-			slog.Error("fping exited with error", "exit_code", ws.ExitStatus(), "stderr", strings.TrimSpace(errbuf.String()))
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			slog.Error("failed to run fping", "err", err)
+			return
+		}
+		// fping exits 1 when some hosts are unreachable and 2 when some host
+		// addresses could not be resolved; stderr still contains valid results
+		// for all other hosts in the batch.
+		code := exitErr.ExitCode()
+		if code != 1 && code != 2 {
+			slog.Error("fping exited with error", "exit_code", code, "stderr", strings.TrimSpace(errbuf.String()))
 			return
 		}
 	}
