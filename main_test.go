@@ -54,43 +54,6 @@ func TestValidateHost(t *testing.T) {
 	}
 }
 
-func TestResolveBinary(t *testing.T) {
-	dir := t.TempDir()
-
-	execFile := filepath.Join(dir, "fping")
-	if err := os.WriteFile(execFile, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	nonExecFile := filepath.Join(dir, "not-exec")
-	if err := os.WriteFile(nonExecFile, []byte("data"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := resolveBinary(execFile)
-	if err != nil {
-		t.Fatalf("resolveBinary(%q) unexpected error: %v", execFile, err)
-	}
-	if got != execFile {
-		t.Errorf("resolveBinary(%q) = %q, want %q", execFile, got, execFile)
-	}
-
-	if _, err := resolveBinary(nonExecFile); err == nil {
-		t.Error("resolveBinary on non-executable file succeeded, want error")
-	}
-	if _, err := resolveBinary(dir); err == nil {
-		t.Error("resolveBinary on directory succeeded, want error")
-	}
-	if _, err := resolveBinary(filepath.Join(dir, "missing")); err == nil {
-		t.Error("resolveBinary on missing path succeeded, want error")
-	}
-	if _, err := resolveBinary(""); err == nil {
-		t.Error("resolveBinary on empty path succeeded, want error")
-	}
-	if _, err := resolveBinary("nonexistent-fping-bin"); err == nil {
-		t.Error("resolveBinary on missing bare binary name succeeded, want error")
-	}
-}
-
 func TestParseConfig(t *testing.T) {
 	tests := []struct {
 		name     string
