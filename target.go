@@ -13,18 +13,18 @@ import (
 // single monitored host.
 type Target struct {
 	mu           sync.RWMutex
-	spec         TargetSpec
+	host         string
 	registry     *prometheus.Registry
 	measurements *Measurements
 }
 
-func NewTarget(ts TargetSpec) *Target {
+func NewTarget(host string) *Target {
 	t := Target{
-		spec:     ts,
+		host:     host,
 		registry: prometheus.NewRegistry(),
 	}
 
-	slog.Info("registered new target", "host", ts.host)
+	slog.Info("registered new target", "host", host)
 
 	t.registry.MustRegister(&t)
 

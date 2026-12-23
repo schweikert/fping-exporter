@@ -61,11 +61,11 @@ func newHelperRunner(t *testing.T, mode string) *ExecRunner {
 }
 
 func TestExecRunnerProbe(t *testing.T) {
-	spec := WorkerSpec{period: 60 * time.Second, count: 3, minWait: 10}
+	params := ProbeParams{period: 60 * time.Second, count: 3, minWait: 10}
 
 	t.Run("exit 0 parses all hosts", func(t *testing.T) {
 		r := newHelperRunner(t, "exit0")
-		out, err := r.Probe(context.Background(), spec, []string{"127.0.0.1", "::1"})
+		out, err := r.Probe(context.Background(), params, []string{"127.0.0.1", "::1"})
 		if err != nil {
 			t.Fatalf("Probe unexpected error: %v", err)
 		}
@@ -79,7 +79,7 @@ func TestExecRunnerProbe(t *testing.T) {
 
 	t.Run("exit 1 unreachable host is parsed without error", func(t *testing.T) {
 		r := newHelperRunner(t, "exit1")
-		out, err := r.Probe(context.Background(), spec, []string{"127.0.0.1", "192.0.2.1"})
+		out, err := r.Probe(context.Background(), params, []string{"127.0.0.1", "192.0.2.1"})
 		if err != nil {
 			t.Fatalf("Probe unexpected error: %v", err)
 		}
@@ -90,7 +90,7 @@ func TestExecRunnerProbe(t *testing.T) {
 
 	t.Run("exit 2 DNS error returns diagnostics and valid hosts", func(t *testing.T) {
 		r := newHelperRunner(t, "exit2")
-		out, err := r.Probe(context.Background(), spec, []string{"missing.invalid", "127.0.0.1"})
+		out, err := r.Probe(context.Background(), params, []string{"missing.invalid", "127.0.0.1"})
 		if err != nil {
 			t.Fatalf("Probe unexpected error: %v", err)
 		}
@@ -107,7 +107,7 @@ func TestExecRunnerProbe(t *testing.T) {
 
 	t.Run("exit 3 invalid args returns error with stderr", func(t *testing.T) {
 		r := newHelperRunner(t, "exit3")
-		_, err := r.Probe(context.Background(), spec, []string{"127.0.0.1"})
+		_, err := r.Probe(context.Background(), params, []string{"127.0.0.1"})
 		if err == nil || !strings.Contains(err.Error(), "invalid option") {
 			t.Fatalf("Probe err = %v, want error containing stderr detail", err)
 		}
@@ -115,7 +115,7 @@ func TestExecRunnerProbe(t *testing.T) {
 
 	t.Run("exit 4 permission error returns error with stderr", func(t *testing.T) {
 		r := newHelperRunner(t, "exit4")
-		_, err := r.Probe(context.Background(), spec, []string{"127.0.0.1"})
+		_, err := r.Probe(context.Background(), params, []string{"127.0.0.1"})
 		if err == nil || !strings.Contains(err.Error(), "Permission denied") {
 			t.Fatalf("Probe err = %v, want error containing Permission denied", err)
 		}
@@ -123,7 +123,7 @@ func TestExecRunnerProbe(t *testing.T) {
 
 	t.Run("exit 4 stdout-only error includes stdout detail", func(t *testing.T) {
 		r := newHelperRunner(t, "exit4-stdout")
-		_, err := r.Probe(context.Background(), spec, []string{"127.0.0.1"})
+		_, err := r.Probe(context.Background(), params, []string{"127.0.0.1"})
 		if err == nil || !strings.Contains(err.Error(), "stdout failure detail") {
 			t.Fatalf("Probe err = %v, want error containing stdout detail", err)
 		}
@@ -131,7 +131,7 @@ func TestExecRunnerProbe(t *testing.T) {
 
 	t.Run("empty host list returns empty output without spawning", func(t *testing.T) {
 		r := &ExecRunner{binaryPath: "/nonexistent/fping-binary"}
-		out, err := r.Probe(context.Background(), spec, nil)
+		out, err := r.Probe(context.Background(), params, nil)
 		if err != nil || len(out.hosts) != 0 {
 			t.Fatalf("Probe(nil) = (%+v, %v), want empty output with nil error", out, err)
 		}
@@ -142,7 +142,7 @@ func TestExecRunnerProbe(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 
-		_, err := r.Probe(ctx, spec, []string{"127.0.0.1"})
+		_, err := r.Probe(ctx, params, []string{"127.0.0.1"})
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("Probe err = %v, want context.DeadlineExceeded", err)
 		}
@@ -150,7 +150,7 @@ func TestExecRunnerProbe(t *testing.T) {
 
 	t.Run("missing binary returns spawn error without panic", func(t *testing.T) {
 		r := &ExecRunner{binaryPath: "/nonexistent/fping-binary"}
-		_, err := r.Probe(context.Background(), spec, []string{"127.0.0.1"})
+		_, err := r.Probe(context.Background(), params, []string{"127.0.0.1"})
 		if err == nil {
 			t.Fatal("Probe with missing binary succeeded, want error")
 		}
@@ -158,7 +158,7 @@ func TestExecRunnerProbe(t *testing.T) {
 
 	t.Run("rejects unsafe host", func(t *testing.T) {
 		r := &ExecRunner{binaryPath: "/nonexistent/fping-binary"}
-		_, err := r.Probe(context.Background(), spec, []string{"-v"})
+		_, err := r.Probe(context.Background(), params, []string{"-v"})
 		if err == nil || !strings.Contains(err.Error(), "invalid host") {
 			t.Fatalf("Probe with '-v' err = %v, want invalid host validation error", err)
 		}
@@ -218,12 +218,12 @@ func TestResolveBinary(t *testing.T) {
 }
 
 func TestBuildFpingArgs(t *testing.T) {
-	spec := WorkerSpec{
+	params := ProbeParams{
 		period:  60 * time.Second,
 		count:   20,
 		minWait: 10,
 	}
-	got, err := buildFpingArgs(spec, []string{"127.0.0.1", "::1"})
+	got, err := buildFpingArgs(params, []string{"127.0.0.1", "::1"})
 	if err != nil {
 		t.Fatalf("buildFpingArgs unexpected error: %v", err)
 	}
@@ -237,10 +237,10 @@ func TestBuildFpingArgs(t *testing.T) {
 		}
 	}
 
-	if _, err := buildFpingArgs(WorkerSpec{period: 60 * time.Second, count: 0, minWait: 10}, []string{"127.0.0.1"}); err == nil {
+	if _, err := buildFpingArgs(ProbeParams{period: 60 * time.Second, count: 0, minWait: 10}, []string{"127.0.0.1"}); err == nil {
 		t.Error("buildFpingArgs with count=0 succeeded, want error")
 	}
-	if _, err := buildFpingArgs(WorkerSpec{period: 86400 * time.Second, count: maxCount + 1, minWait: 10}, []string{"127.0.0.1"}); err == nil {
+	if _, err := buildFpingArgs(ProbeParams{period: 86400 * time.Second, count: maxCount + 1, minWait: 10}, []string{"127.0.0.1"}); err == nil {
 		t.Errorf("buildFpingArgs with count=%d succeeded, want error", maxCount+1)
 	}
 }

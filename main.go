@@ -206,15 +206,7 @@ func probeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := GetTarget(
-		WorkerSpec{
-			period: time.Second * time.Duration(opts.Period),
-			count:  opts.Count,
-		},
-		TargetSpec{
-			host: host,
-		},
-	)
+	target := pm.Target(host)
 
 	h := promhttp.HandlerFor(target.registry, promhttp.HandlerOpts{})
 	h.ServeHTTP(w, r)

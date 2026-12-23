@@ -61,30 +61,24 @@ func TestParseFpingOutput(t *testing.T) {
 	}
 }
 
-func TestNormalizeWorkerSpec(t *testing.T) {
-	origCount := opts.Count
-	opts.Count = 20
-	t.Cleanup(func() { opts.Count = origCount })
-
-	slow := normalizeWorkerSpec(WorkerSpec{period: 60 * time.Second})
-	if slow.count != 20 || slow.minWait != defaultMinWait {
-		t.Errorf("60s spec = %+v, want count=20 minWait=%d", slow, defaultMinWait)
+func TestDefaultMinWaitForPeriod(t *testing.T) {
+	if got := defaultMinWaitForPeriod(60 * time.Second); got != defaultMinWait {
+		t.Errorf("defaultMinWaitForPeriod(60s) = %d, want %d", got, defaultMinWait)
 	}
-
-	fast := normalizeWorkerSpec(WorkerSpec{period: 10 * time.Second})
-	if fast.count != 20 || fast.minWait != 1 {
-		t.Errorf("10s spec = %+v, want count=20 minWait=1", fast)
+	if got := defaultMinWaitForPeriod(10 * time.Second); got != 1 {
+		t.Errorf("defaultMinWaitForPeriod(10s) = %d, want 1", got)
 	}
 }
 
-func TestWorkerConcurrentTargetRegistrationAndResults(t *testing.T) {
+func TestProbeManagerConcurrentTargetRegistrationAndResults(t *testing.T) {
 	origLogger := slog.Default()
 	slog.SetDefault(slog.New(slog.DiscardHandler))
 	t.Cleanup(func() { slog.SetDefault(origLogger) })
 
-	w := &Worker{
-		spec:    WorkerSpec{period: 60 * time.Second, count: 3, minWait: 10},
-		targets: make(map[TargetSpec]*Target),
+	m := &ProbeManager{
+		started: true,
+		params:  ProbeParams{period: 60 * time.Second, count: 3, minWait: 10},
+		targets: make(map[string]*Target),
 	}
 
 	var wg sync.WaitGroup
@@ -95,7 +89,7 @@ func TestWorkerConcurrentTargetRegistrationAndResults(t *testing.T) {
 			defer wg.Done()
 			for i := range 50 {
 				host := fmt.Sprintf("host-%d-%d.example", id, i)
-				w.GetWorkerTarget(TargetSpec{host: host})
+				m.Target(host)
 			}
 		}(g)
 	}
@@ -106,24 +100,24 @@ func TestWorkerConcurrentTargetRegistrationAndResults(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 50 {
-				snap := w.snapshotTargets()
+				snap := m.snapshotTargets()
 				var b strings.Builder
 				for _, tgt := range snap {
-					fmt.Fprintf(&b, "%s : 1.0 2.0 3.0\n", tgt.spec.host)
+					fmt.Fprintf(&b, "%s : 1.0 2.0 3.0\n", tgt.host)
 				}
 				parsed, err := parseFpingOutput(strings.NewReader(b.String()))
 				if err != nil {
 					t.Errorf("parseFpingOutput: %v", err)
 					return
 				}
-				w.applyOutput(parsed)
+				m.applyOutput(parsed)
 			}
 		}()
 	}
 
 	wg.Wait()
 
-	if got := len(w.snapshotTargets()); got != 200 {
+	if got := len(m.snapshotTargets()); got != 200 {
 		t.Fatalf("snapshotTargets() len = %d, want 200", got)
 	}
 }
