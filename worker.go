@@ -101,6 +101,27 @@ func (w *Worker) snapshotTargets() []*Target {
 	return targets
 }
 
+// buildFpingArgs constructs the `fping` argument vector for a cycle.
+// It always places "--" immediately before host arguments so no target value
+// can ever be interpreted by fping as a command-line option.
+func buildFpingArgs(spec WorkerSpec, hosts []string) []string {
+	// Budget 50% of the period across `count` rounds (`period * 500ms / count`)
+	// so all rounds plus final probe timeout and DNS lookups finish well before
+	// the next scrape.
+	count := max(spec.count, 1)
+	packetIntervalMs := spec.period.Milliseconds() / 2 / int64(count)
+	args := make([]string, 0, 8+len(hosts))
+	args = append(args,
+		"-q", // quiet
+		"-p", strconv.FormatInt(packetIntervalMs, 10),
+		"-C", strconv.FormatUint(uint64(count), 10),
+		"-i", strconv.FormatUint(uint64(spec.minWait), 10),
+		"--",
+	)
+	args = append(args, hosts...)
+	return args
+}
+
 func (w *Worker) cycleRun(sleepTime time.Duration) {
 	time.Sleep(sleepTime)
 
@@ -115,21 +136,11 @@ func (w *Worker) cycleRun(sleepTime time.Duration) {
 		return
 	}
 
-	// Budget 50% of the period across `count` rounds (`period * 500ms / count`)
-	// so all rounds plus final probe timeout and DNS lookups finish well before
-	// the next scrape.
-	fpingArgs := []string{
-		"-q", // quiet
-		"-p", // period
-		fmt.Sprintf("%.0f", w.spec.period.Seconds()*500/float64(w.spec.count)),
-		"-C", // count
-		strconv.FormatUint(uint64(w.spec.count), 10),
-		"-i", // min-wait
-		strconv.FormatUint(uint64(w.spec.minWait), 10),
+	hosts := make([]string, len(targets))
+	for i, t := range targets {
+		hosts[i] = t.spec.host
 	}
-	for _, t := range targets {
-		fpingArgs = append(fpingArgs, t.spec.host)
-	}
+	fpingArgs := buildFpingArgs(w.spec, hosts)
 
 	ctx, cancel := context.WithTimeout(context.Background(), w.spec.period)
 	defer cancel()
