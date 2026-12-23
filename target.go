@@ -104,10 +104,11 @@ func (t *Target) Collect(ch chan<- prometheus.Metric) {
 		float64(t.measurements.RTTCount()),
 	)
 
-	count := float64(len(t.measurements.rtt))
-	for i := range t.measurements.rtt {
+	sent := t.measurements.SentCount()
+	count := float64(sent)
+	for i := 0; i < sent; i++ {
 		quantile := fmt.Sprintf("%.3f", (float64(i)+1.0)/count)
-		if t.measurements.lost[i] {
+		if i >= len(t.measurements.rtts) {
 			ch <- prometheus.MustNewConstMetric(
 				fpingRTTDesc,
 				prometheus.GaugeValue,
@@ -118,7 +119,7 @@ func (t *Target) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(
 				fpingRTTDesc,
 				prometheus.GaugeValue,
-				t.measurements.rtt[i],
+				t.measurements.rtts[i],
 				quantile,
 			)
 		}
