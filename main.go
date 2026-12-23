@@ -37,12 +37,13 @@ var (
 
 // cliConfig holds parsed and validated command-line options.
 type cliConfig struct {
-	Listen   string
-	Period   uint
-	Fping    string
-	Count    uint
-	LogLevel slog.Level
-	Version  bool
+	Listen    string
+	Period    uint
+	Fping     string
+	Count     uint
+	BatchSize int
+	LogLevel  slog.Level
+	Version   bool
 }
 
 // --- Target Validation ---
@@ -93,11 +94,12 @@ func parseLogLevel(raw string) (slog.Level, error) {
 
 func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 	cfg := cliConfig{
-		Listen:   ":9605",
-		Period:   60,
-		Fping:    "fping",
-		Count:    20,
-		LogLevel: slog.LevelInfo,
+		Listen:    ":9605",
+		Period:    60,
+		Fping:     "fping",
+		Count:     20,
+		BatchSize: defaultMaxBatchSize,
+		LogLevel:  slog.LevelInfo,
 	}
 	logLevelStr := "info"
 
@@ -113,6 +115,7 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.StringVar(&cfg.Fping, "fping", cfg.Fping, "Path or name of the fping binary (`PATH`)")
 	fs.UintVar(&cfg.Count, "c", cfg.Count, "Number of pings to send each period (`N`)")
 	fs.UintVar(&cfg.Count, "count", cfg.Count, "Number of pings to send each period (`N`)")
+	fs.IntVar(&cfg.BatchSize, "batch-size", cfg.BatchSize, "Maximum targets per fping invocation (`N`)")
 	fs.StringVar(&logLevelStr, "log-level", logLevelStr, "Log level (`debug|info|warn|error`)")
 	fs.BoolVar(&cfg.Version, "version", false, "Show version and exit")
 
@@ -122,6 +125,7 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 		_, _ = fmt.Fprintf(stderr, "  -p, --period SECS          Period in seconds, >= 2 (default 60)\n")
 		_, _ = fmt.Fprintf(stderr, "  -f, --fping PATH           Fping binary name or path (default %q)\n", "fping")
 		_, _ = fmt.Fprintf(stderr, "  -c, --count N              Number of pings per period, 1..%d (default 20)\n", maxCount)
+		_, _ = fmt.Fprintf(stderr, "      --batch-size N         Max targets per fping invocation, >= 1 (default %d)\n", defaultMaxBatchSize)
 		_, _ = fmt.Fprintf(stderr, "      --log-level LEVEL      Log level: debug, info, warn, error (default %q)\n", "info")
 		_, _ = fmt.Fprintf(stderr, "      --version              Show version and exit\n")
 		_, _ = fmt.Fprintf(stderr, "  -h, --help                 Show this help message and exit\n")
@@ -154,6 +158,9 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 	}
 	if cfg.Count < 1 || cfg.Count > maxCount {
 		return cfg, fmt.Errorf("invalid count %d: must be between 1 and %d", cfg.Count, maxCount)
+	}
+	if cfg.BatchSize < 1 {
+		return cfg, fmt.Errorf("invalid batch-size %d: must be >= 1", cfg.BatchSize)
 	}
 
 	period := time.Duration(cfg.Period) * time.Second
@@ -239,8 +246,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	pm := NewProbeManager(ProbeManagerConfig{
-		Period: time.Duration(cfg.Period) * time.Second,
-		Count:  cfg.Count,
+		Period:       time.Duration(cfg.Period) * time.Second,
+		Count:        cfg.Count,
+		MaxBatchSize: cfg.BatchSize,
 	}, runner, logger)
 	defer pm.Close()
 
@@ -261,6 +269,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"listen", cfg.Listen,
 		"period_s", cfg.Period,
 		"count", cfg.Count,
+		"batch_size", cfg.BatchSize,
 		"fping", runner.binaryPath,
 	)
 

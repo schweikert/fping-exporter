@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -31,11 +33,27 @@ func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
 	}
 }
 
+type fakeProbeCall struct {
+	hosts    []string
+	deadline time.Time
+}
+
 type fakeProber struct {
-	fn func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error)
+	mu    sync.Mutex
+	calls []fakeProbeCall
+	fn    func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error)
 }
 
 func (f *fakeProber) Probe(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+	deadline, _ := ctx.Deadline()
+
+	f.mu.Lock()
+	f.calls = append(f.calls, fakeProbeCall{
+		hosts:    slices.Clone(hosts),
+		deadline: deadline,
+	})
+	f.mu.Unlock()
+
 	if f.fn != nil {
 		return f.fn(ctx, params, hosts)
 	}
@@ -101,6 +119,155 @@ func TestDefaultMinWaitForPeriod(t *testing.T) {
 	if got := defaultMinWaitForPeriod(10 * time.Second); got != 1 {
 		t.Errorf("defaultMinWaitForPeriod(10s) = %d, want 1", got)
 	}
+}
+
+func TestMaxSafeBatchSize(t *testing.T) {
+	// 60s / 2 / 20 = 1500ms packet interval, minWait = 10ms => 150 safe hosts.
+	params := ProbeParams{period: 60 * time.Second, count: 20, minWait: defaultMinWaitForPeriod(60 * time.Second)}
+	if got := maxSafeBatchSize(params); got != 150 {
+		t.Errorf("maxSafeBatchSize(60s, 20) = %d, want 150", got)
+	}
+
+	// 15s / 2 / 20 = 375ms packet interval, minWait = 10ms => 37 safe hosts.
+	tight := ProbeParams{period: 15 * time.Second, count: 20, minWait: defaultMinWaitForPeriod(15 * time.Second)}
+	if got := maxSafeBatchSize(tight); got != 37 {
+		t.Errorf("maxSafeBatchSize(15s, 20) = %d, want 37", got)
+	}
+}
+
+func TestProbeManagerBoundedBatching(t *testing.T) {
+	t.Run("splits targets across batches with shared cycle deadline", func(t *testing.T) {
+		prober := &fakeProber{}
+		pm := NewProbeManager(ProbeManagerConfig{
+			Period:       60 * time.Second,
+			Count:        3,
+			MaxBatchSize: 3,
+			InitialDelay: time.Hour,
+		}, prober, slog.New(slog.DiscardHandler))
+		t.Cleanup(pm.Close)
+
+		targets := make([]*Target, 7)
+		for i := range targets {
+			targets[i] = pm.Target(fmt.Sprintf("host-%d.example", i))
+		}
+
+		pm.runCycle(t.Context())
+
+		prober.mu.Lock()
+		calls := slices.Clone(prober.calls)
+		prober.mu.Unlock()
+
+		if len(calls) != 3 {
+			t.Fatalf("batch calls = %d, want 3 (7 targets / batch size 3)", len(calls))
+		}
+
+		seen := make(map[string]bool)
+		firstDeadline := calls[0].deadline
+		if firstDeadline.IsZero() {
+			t.Fatal("expected non-zero shared cycleCtx deadline")
+		}
+		for _, c := range calls {
+			if len(c.hosts) > 3 {
+				t.Errorf("batch size %d exceeded limit 3: %v", len(c.hosts), c.hosts)
+			}
+			if !c.deadline.Equal(firstDeadline) {
+				t.Errorf("batch deadline %v != shared cycleCtx deadline %v", c.deadline, firstDeadline)
+			}
+			for _, h := range c.hosts {
+				if seen[h] {
+					t.Errorf("duplicate host %q across batches", h)
+				}
+				seen[h] = true
+			}
+		}
+		if len(seen) != 7 {
+			t.Errorf("total probed hosts = %d, want 7", len(seen))
+		}
+		for i, tgt := range targets {
+			tgt.mu.RLock()
+			gotM := tgt.measurements
+			tgt.mu.RUnlock()
+			if gotM == nil || gotM.RTTCount() != 3 {
+				t.Errorf("target %d measurements = %+v, want 3 RTTs", i, gotM)
+			}
+		}
+	})
+
+	t.Run("clamps effectiveBatchSize to duty-cycle budget", func(t *testing.T) {
+		clamped := NewProbeManager(ProbeManagerConfig{
+			Period:       15 * time.Second,
+			Count:        20,
+			MaxBatchSize: 100,
+			InitialDelay: time.Hour,
+		}, &fakeProber{}, slog.New(slog.DiscardHandler))
+		t.Cleanup(clamped.Close)
+		if got := clamped.effectiveBatchSize(); got != 37 {
+			t.Errorf("effectiveBatchSize(15s, count=20, maxBatchSize=100) = %d, want 37", got)
+		}
+	})
+
+	t.Run("caps concurrent batches at maxConcurrentBatches", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			totalHosts := maxConcurrentBatches + 4
+			var mu sync.Mutex
+			var inFlight, peak int
+			entered := make(chan struct{}, totalHosts)
+			gate := make(chan struct{})
+			boundedProber := &fakeProber{
+				fn: func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+					mu.Lock()
+					inFlight++
+					peak = max(peak, inFlight)
+					mu.Unlock()
+					defer func() {
+						mu.Lock()
+						inFlight--
+						mu.Unlock()
+					}()
+					entered <- struct{}{}
+					select {
+					case <-gate:
+					case <-ctx.Done():
+					}
+					return fpingOutput{hosts: make(map[string]Measurements)}, nil
+				},
+			}
+			bounded := NewProbeManager(ProbeManagerConfig{
+				Period:       60 * time.Second,
+				Count:        3,
+				MaxBatchSize: 1,
+				InitialDelay: time.Hour,
+			}, boundedProber, slog.New(slog.DiscardHandler))
+			defer bounded.Close()
+			for i := range totalHosts {
+				bounded.Target(fmt.Sprintf("cap-%d.example", i))
+			}
+			var gateWG sync.WaitGroup
+			gateWG.Go(func() {
+				for range maxConcurrentBatches {
+					select {
+					case <-entered:
+					case <-t.Context().Done():
+						return
+					}
+				}
+				synctest.Wait()
+				close(gate)
+			})
+			bounded.runCycle(t.Context())
+			gateWG.Wait()
+
+			if peak != maxConcurrentBatches {
+				t.Errorf("peak concurrent Probe calls = %d, want %d", peak, maxConcurrentBatches)
+			}
+			boundedProber.mu.Lock()
+			gotCalls := len(boundedProber.calls)
+			boundedProber.mu.Unlock()
+			if gotCalls != totalHosts {
+				t.Errorf("completed Probe calls = %d, want %d", gotCalls, totalHosts)
+			}
+		})
+	})
 }
 
 func TestProbeManagerGracefulShutdownCancelsInFlightProbe(t *testing.T) {

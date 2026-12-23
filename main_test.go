@@ -71,8 +71,16 @@ func TestParseConfig(t *testing.T) {
 			name: "defaults",
 			args: nil,
 			check: func(t *testing.T, cfg cliConfig) {
-				if cfg.Listen != ":9605" || cfg.Period != 60 || cfg.Fping != "fping" || cfg.Count != 20 || cfg.LogLevel != slog.LevelInfo {
-					t.Errorf("unexpected defaults: %+v", cfg)
+				want := cliConfig{
+					Listen:    ":9605",
+					Period:    60,
+					Fping:     "fping",
+					Count:     20,
+					BatchSize: defaultMaxBatchSize,
+					LogLevel:  slog.LevelInfo,
+				}
+				if cfg != want {
+					t.Errorf("got %+v, want %+v", cfg, want)
 				}
 			},
 		},
@@ -87,12 +95,30 @@ func TestParseConfig(t *testing.T) {
 		},
 		{
 			name: "long flags",
-			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--log-level=debug"},
+			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--batch-size=25", "--log-level=debug"},
 			check: func(t *testing.T, cfg cliConfig) {
-				if cfg.Listen != ":9100" || cfg.Period != 10 || cfg.Fping != "/usr/local/bin/fping" || cfg.Count != 5 || cfg.LogLevel != slog.LevelDebug {
-					t.Errorf("unexpected cfg: %+v", cfg)
+				want := cliConfig{
+					Listen:    ":9100",
+					Period:    10,
+					Fping:     "/usr/local/bin/fping",
+					Count:     5,
+					BatchSize: 25,
+					LogLevel:  slog.LevelDebug,
+				}
+				if cfg != want {
+					t.Errorf("got %+v, want %+v", cfg, want)
 				}
 			},
+		},
+		{
+			name:    "batch size zero",
+			args:    []string{"--batch-size", "0"},
+			wantErr: true,
+		},
+		{
+			name:    "batch size negative",
+			args:    []string{"--batch-size", "-1"},
+			wantErr: true,
 		},
 		{
 			name: "version flag",
