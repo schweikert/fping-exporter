@@ -119,3 +119,27 @@ func (m Measurements) RTTCount() int {
 func (m Measurements) RTTSum() float64 {
 	return m.rttSum
 }
+
+// Quantile returns the nearest-rank quantile q in [0, 1] over the sorted
+// received RTTs in seconds, or (0, false) when no replies were received or q
+// is outside [0, 1].
+//
+// Computing quantiles strictly over received RTTs (rather than sorting lost
+// probes to the tail as NaN) keeps the RTT median anchored to actual
+// latency under partial packet loss and avoids NaN poisoning in PromQL
+// range aggregations like avg_over_time(...[$__interval]).
+func (m Measurements) Quantile(q float64) (float64, bool) {
+	n := len(m.rtts)
+	if n == 0 || math.IsNaN(q) || q < 0 || q > 1 {
+		return 0, false
+	}
+	// Subtracting 1e-9 guards against IEEE-754 products like 0.55*100 = 55.00000000000001
+	// rounding up to the next rank instead of staying on rank 55.
+	idx := int(math.Ceil(q*float64(n)-1e-9)) - 1
+	if idx < 0 {
+		idx = 0
+	} else if idx >= n {
+		idx = n - 1
+	}
+	return m.rtts[idx], true
+}
