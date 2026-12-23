@@ -2,37 +2,64 @@ package main
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	flags "github.com/jessevdk/go-flags"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 const (
-	maxHostLength = 253
+	// minPerHostIntervalMs matches fping's non-root MIN_PERHOST_INTERVAL (10ms)
+	// so invalid period/count combinations fail fast at startup instead of
+	// causing fping to exit 3 on every cycle.
+	minPerHostIntervalMs = 10
+	maxPeriodSeconds     = 86400
+	maxCount             = 1000
+	maxHostLength        = 253
 )
-
-var opts struct {
-	Listen  string `short:"l" long:"listen" description:"Listen address" value-name:"[HOST]:PORT" default:":9605"`
-	Period  uint   `short:"p" long:"period" description:"Period in seconds, should match Prometheus scrape interval" value-name:"SECS" default:"60"`
-	Fping   string `short:"f" long:"fping"  description:"Fping binary path" value-name:"PATH" default:"/usr/bin/fping"`
-	Count   uint   `short:"c" long:"count"  description:"Number of pings to send at each period" value-name:"N" default:"20"`
-	Version bool   `long:"version" description:"Show version"`
-}
 
 var (
 	buildVersion = "dev"
 	buildCommit  = "none"
 	buildDate    = "unknown"
 )
+
+var fpingFallbackDirs = []string{
+	"/usr/local/bin",
+	"/usr/local/sbin",
+	"/usr/bin",
+	"/usr/sbin",
+}
+
+// cliConfig holds parsed and validated command-line options.
+type cliConfig struct {
+	Listen   string
+	Period   uint
+	Fping    string
+	Count    uint
+	LogLevel slog.Level
+	Version  bool
+}
+
+// opts holds the active configuration for workers.
+var opts = cliConfig{
+	Listen: ":9605",
+	Period: 60,
+	Fping:  "fping",
+	Count:  20,
+}
+
+// --- Target & Binary Validation ---
 
 // validateHost verifies that a raw `?target=` value is a safe printable-ASCII
 // host or IP literal that cannot inject whitespace, control characters, or CLI
@@ -59,6 +86,142 @@ func validateHost(raw string) error {
 		}
 	}
 	return nil
+}
+
+// resolveBinary locates an executable fping binary. When spec is a bare name
+// (contains no '/'), it checks PATH via exec.LookPath and then checks the same
+// binary name in standard system install directories.
+func resolveBinary(spec string) (string, error) {
+	if spec == "" {
+		return "", errors.New("fping binary path must not be empty")
+	}
+
+	if strings.Contains(spec, "/") {
+		if err := checkExecutable(spec); err != nil {
+			return "", fmt.Errorf("fping binary %q: %w", spec, err)
+		}
+		return spec, nil
+	}
+
+	if p, err := exec.LookPath(spec); err == nil {
+		if err := checkExecutable(p); err == nil {
+			return p, nil
+		}
+	}
+
+	for _, dir := range fpingFallbackDirs {
+		candidate := filepath.Join(dir, spec)
+		if err := checkExecutable(candidate); err == nil {
+			return candidate, nil
+		}
+	}
+
+	return "", fmt.Errorf("could not find executable %q in PATH or standard directories (%s)", spec, strings.Join(fpingFallbackDirs, ", "))
+}
+
+func checkExecutable(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return errors.New("path is a directory")
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return errors.New("file is not executable")
+	}
+	return nil
+}
+
+// --- CLI Parsing ---
+
+func parseLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("invalid log level %q (expected debug, info, warn, or error)", raw)
+	}
+}
+
+func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
+	cfg := cliConfig{
+		Listen:   ":9605",
+		Period:   60,
+		Fping:    "fping",
+		Count:    20,
+		LogLevel: slog.LevelInfo,
+	}
+	logLevelStr := "info"
+
+	fs := flag.NewFlagSet("fping-exporter", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+
+	fs.StringVar(&cfg.Listen, "l", cfg.Listen, "Listen address (`[HOST]:PORT`)")
+	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "Listen address (`[HOST]:PORT`)")
+	fs.UintVar(&cfg.Period, "p", cfg.Period, "Probe period in seconds, should match Prometheus scrape interval (`SECS`)")
+	fs.UintVar(&cfg.Period, "period", cfg.Period, "Probe period in seconds, should match Prometheus scrape interval (`SECS`)")
+	fs.StringVar(&cfg.Fping, "f", cfg.Fping, "Path or name of the fping binary (`PATH`)")
+	fs.StringVar(&cfg.Fping, "fping", cfg.Fping, "Path or name of the fping binary (`PATH`)")
+	fs.UintVar(&cfg.Count, "c", cfg.Count, "Number of pings to send each period (`N`)")
+	fs.UintVar(&cfg.Count, "count", cfg.Count, "Number of pings to send each period (`N`)")
+	fs.StringVar(&logLevelStr, "log-level", logLevelStr, "Log level (`debug|info|warn|error`)")
+	fs.BoolVar(&cfg.Version, "version", false, "Show version and exit")
+
+	writeUsage := func() {
+		_, _ = fmt.Fprintf(stderr, "Usage: fping-exporter [options]\n\nOptions:\n")
+		_, _ = fmt.Fprintf(stderr, "  -l, --listen [HOST]:PORT   Listen address (default %q)\n", ":9605")
+		_, _ = fmt.Fprintf(stderr, "  -p, --period SECS          Period in seconds, >= 2 (default 60)\n")
+		_, _ = fmt.Fprintf(stderr, "  -f, --fping PATH           Fping binary name or path (default %q)\n", "fping")
+		_, _ = fmt.Fprintf(stderr, "  -c, --count N              Number of pings per period, 1..%d (default 20)\n", maxCount)
+		_, _ = fmt.Fprintf(stderr, "      --log-level LEVEL      Log level: debug, info, warn, error (default %q)\n", "info")
+		_, _ = fmt.Fprintf(stderr, "      --version              Show version and exit\n")
+		_, _ = fmt.Fprintf(stderr, "  -h, --help                 Show this help message and exit\n")
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeUsage()
+		}
+		return cfg, err
+	}
+	if fs.NArg() > 0 {
+		return cfg, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if cfg.Version {
+		return cfg, nil
+	}
+
+	lvl, err := parseLogLevel(logLevelStr)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.LogLevel = lvl
+
+	if strings.TrimSpace(cfg.Listen) == "" {
+		return cfg, errors.New("invalid listen address: must not be empty")
+	}
+	if cfg.Period < 2 || cfg.Period > maxPeriodSeconds {
+		return cfg, fmt.Errorf("invalid period %d: must be between 2 and %d seconds", cfg.Period, maxPeriodSeconds)
+	}
+	if cfg.Count < 1 || cfg.Count > maxCount {
+		return cfg, fmt.Errorf("invalid count %d: must be between 1 and %d", cfg.Count, maxCount)
+	}
+
+	period := time.Duration(cfg.Period) * time.Second
+	packetIntervalMs := uint64(period.Milliseconds()/2) / uint64(cfg.Count)
+	if packetIntervalMs < minPerHostIntervalMs {
+		return cfg, fmt.Errorf("period %ds with count %d yields per-host interval %dms (< %dms minimum)", cfg.Period, cfg.Count, packetIntervalMs, minPerHostIntervalMs)
+	}
+
+	return cfg, nil
 }
 
 // --- HTTP Handlers ---
@@ -119,17 +282,47 @@ func newServeMux() *http.ServeMux {
 	return mux
 }
 
+func run(args []string, stdout, stderr io.Writer) int {
+	cfg, err := parseConfig(args, stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+
+	if cfg.Version {
+		_, _ = fmt.Fprintf(stdout, "fping-exporter %s (commit %s, built %s)\n", buildVersion, buildCommit, buildDate)
+		return 0
+	}
+
+	fpingPath, err := resolveBinary(cfg.Fping)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	cfg.Fping = fpingPath
+	opts = cfg
+
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	slog.SetDefault(logger)
+
+	slog.Info("starting fping-exporter",
+		"version", buildVersion,
+		"listen", cfg.Listen,
+		"period_s", cfg.Period,
+		"count", cfg.Count,
+		"fping", cfg.Fping,
+	)
+
+	if err := http.ListenAndServe(cfg.Listen, newServeMux()); err != nil {
+		slog.Error("HTTP server failed", "err", err)
+		return 1
+	}
+	return 0
+}
+
 func main() {
-	if _, err := flags.Parse(&opts); err != nil {
-		os.Exit(0)
-	}
-	if opts.Version {
-		fmt.Printf("fping-exporter %v (commit %v, built %v)\n", buildVersion, buildCommit, buildDate)
-		os.Exit(0)
-	}
-	if _, err := os.Stat(opts.Fping); os.IsNotExist(err) {
-		fmt.Printf("could not find fping at %q\n", opts.Fping)
-		os.Exit(1)
-	}
-	log.Fatal(http.ListenAndServe(opts.Listen, newServeMux()))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
