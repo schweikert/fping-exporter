@@ -13,6 +13,44 @@ import (
 	"time"
 )
 
+// IPFamily selects the IP address family passed to fping (-4, -6, or default).
+type IPFamily uint8
+
+const (
+	IPAny IPFamily = iota
+	IPv4           // passes -4 to fping
+	IPv6           // passes -6 to fping
+
+	numIPFamilies = 3
+)
+
+// String returns the canonical name of the address family.
+func (f IPFamily) String() string {
+	switch f {
+	case IPv4:
+		return "ipv4"
+	case IPv6:
+		return "ipv6"
+	default:
+		return "any"
+	}
+}
+
+// ParseIPFamily parses a CLI or HTTP query IP family value ("any", "ipv4",
+// "ipv6", "4", "6").
+func ParseIPFamily(raw string) (IPFamily, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "any":
+		return IPAny, nil
+	case "ipv4", "4":
+		return IPv4, nil
+	case "ipv6", "6":
+		return IPv6, nil
+	default:
+		return IPAny, fmt.Errorf("invalid IP family %q (expected any, ipv4, or ipv6)", raw)
+	}
+}
+
 var fpingFallbackDirs = []string{
 	"/usr/local/bin",
 	"/usr/local/sbin",
@@ -163,15 +201,21 @@ func buildFpingArgs(params ProbeParams, hosts []string) ([]string, error) {
 	safetyMarginMs := max(int64(200), periodMs/10)
 	timeoutMs := min(int64(defaultPingTimeoutMs), max(int64(minPingTimeoutMs), cycleTimeoutMs-sendSpanMs-safetyMarginMs))
 
-	args := make([]string, 0, 10+len(hosts))
+	args := make([]string, 0, 11+len(hosts))
 	args = append(args,
 		"-q", // quiet
 		"-p", strconv.FormatInt(pingIntervalMs, 10),
 		"-C", strconv.FormatUint(uint64(params.count), 10),
 		"-i", strconv.FormatInt(interHostMs, 10),
 		"-t", strconv.FormatInt(timeoutMs, 10),
-		"--",
 	)
+	switch params.family {
+	case IPv4:
+		args = append(args, "-4")
+	case IPv6:
+		args = append(args, "-6")
+	}
+	args = append(args, "--")
 	args = append(args, hosts...)
 	return args, nil
 }

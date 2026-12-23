@@ -44,6 +44,7 @@ type cliConfig struct {
 	PingInterval time.Duration
 	BatchSize    int
 	TargetTTL    time.Duration
+	IPFamily     IPFamily
 	LogLevel     slog.Level
 	Version      bool
 }
@@ -101,9 +102,12 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 		Fping:     "fping",
 		Count:     20,
 		BatchSize: defaultBatchSize,
+		IPFamily:  IPAny,
 		LogLevel:  slog.LevelInfo,
 	}
 	logLevelStr := "info"
+	ipFamilyStr := ""
+	var forceIPv4, forceIPv6 bool
 
 	fs := flag.NewFlagSet("fping-exporter", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -120,6 +124,9 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 	fs.DurationVar(&cfg.PingInterval, "ping-interval", 0, "Interval between pings to a target, >= 10ms (default min(period/2/count, 1s))")
 	fs.IntVar(&cfg.BatchSize, "batch-size", cfg.BatchSize, "Maximum targets per fping invocation (`N`)")
 	fs.DurationVar(&cfg.TargetTTL, "target-ttl", 0, "Evict targets idle longer than duration (default 3 * period)")
+	fs.StringVar(&ipFamilyStr, "ip-family", "", "Default IP address family (`any|ipv4|ipv6`)")
+	fs.BoolVar(&forceIPv4, "4", false, "Shorthand for --ip-family=ipv4")
+	fs.BoolVar(&forceIPv6, "6", false, "Shorthand for --ip-family=ipv6")
 	fs.StringVar(&logLevelStr, "log-level", logLevelStr, "Log level (`debug|info|warn|error`)")
 	fs.BoolVar(&cfg.Version, "version", false, "Show version and exit")
 
@@ -132,6 +139,7 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 		_, _ = fmt.Fprintf(stderr, "      --ping-interval DUR    Interval between pings to a target, >= 10ms (default min(period/2/count, 1s))\n")
 		_, _ = fmt.Fprintf(stderr, "      --batch-size N         Max targets per fping invocation, >= 1 (default %d)\n", defaultBatchSize)
 		_, _ = fmt.Fprintf(stderr, "      --target-ttl DUR       Idle duration before evicting unscraped targets (default 3 * period)\n")
+		_, _ = fmt.Fprintf(stderr, "  -4, -6, --ip-family FAM    Default IP family: any, ipv4, ipv6 (default %q)\n", "any")
 		_, _ = fmt.Fprintf(stderr, "      --log-level LEVEL      Log level: debug, info, warn, error (default %q)\n", "info")
 		_, _ = fmt.Fprintf(stderr, "      --version              Show version and exit\n")
 		_, _ = fmt.Fprintf(stderr, "  -h, --help                 Show this help message and exit\n")
@@ -155,6 +163,30 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 		return cfg, err
 	}
 	cfg.LogLevel = lvl
+
+	ipFamilySet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "ip-family" {
+			ipFamilySet = true
+		}
+	})
+	if forceIPv4 && forceIPv6 {
+		return cfg, errors.New("flags -4 and -6 are mutually exclusive")
+	}
+	if ipFamilySet {
+		fam, err := ParseIPFamily(ipFamilyStr)
+		if err != nil {
+			return cfg, err
+		}
+		if (forceIPv4 && fam != IPv4) || (forceIPv6 && fam != IPv6) {
+			return cfg, fmt.Errorf("conflicting IP family flags (-4/-6 vs --ip-family=%s)", ipFamilyStr)
+		}
+		cfg.IPFamily = fam
+	} else if forceIPv4 {
+		cfg.IPFamily = IPv4
+	} else if forceIPv6 {
+		cfg.IPFamily = IPv6
+	}
 
 	if strings.TrimSpace(cfg.Listen) == "" {
 		return cfg, errors.New("invalid listen address: must not be empty")
@@ -229,13 +261,28 @@ func newProbeHandler(pm *ProbeManager) http.HandlerFunc {
 			http.Error(w, "duplicate target parameter", http.StatusBadRequest)
 			return
 		}
+		if len(q["family"]) > 1 {
+			http.Error(w, "duplicate family parameter", http.StatusBadRequest)
+			return
+		}
 		host := q.Get("target")
 		if err := validateHost(host); err != nil {
 			http.Error(w, fmt.Sprintf("invalid target parameter: %v", err), http.StatusBadRequest)
 			return
 		}
 
-		target := pm.Target(host)
+		// Preserve the CLI default IP family when ?family= is omitted.
+		family := pm.DefaultIPFamily()
+		if q.Has("family") {
+			var err error
+			family, err = ParseIPFamily(q.Get("family"))
+			if err != nil {
+				http.Error(w, fmt.Sprintf("invalid family parameter: %v", err), http.StatusBadRequest)
+				return
+			}
+		}
+
+		target := pm.Target(host, family)
 		h := promhttp.HandlerFor(target.registry, promhttp.HandlerOpts{})
 		h.ServeHTTP(w, r)
 	}
@@ -273,11 +320,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	period := time.Duration(cfg.Period) * time.Second
 	pm := NewProbeManager(ProbeManagerConfig{
-		Period:       period,
-		Count:        cfg.Count,
-		PingInterval: cfg.PingInterval,
-		BatchSize:    cfg.BatchSize,
-		TargetTTL:    cfg.TargetTTL,
+		Period:        period,
+		Count:         cfg.Count,
+		PingInterval:  cfg.PingInterval,
+		BatchSize:     cfg.BatchSize,
+		TargetTTL:     cfg.TargetTTL,
+		DefaultFamily: cfg.IPFamily,
 	}, runner, logger)
 	defer pm.Close()
 
@@ -301,6 +349,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"ping_interval", cfg.PingInterval,
 		"batch_size", pm.cfg.BatchSize,
 		"target_ttl", cfg.TargetTTL,
+		"ip_family", cfg.IPFamily.String(),
 		"fping", runner.binaryPath,
 	)
 

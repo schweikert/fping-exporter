@@ -79,6 +79,7 @@ func TestParseConfig(t *testing.T) {
 					PingInterval: time.Second,
 					BatchSize:    defaultBatchSize,
 					TargetTTL:    180 * time.Second,
+					IPFamily:     IPAny,
 					LogLevel:     slog.LevelInfo,
 				}
 				if cfg != want {
@@ -88,16 +89,16 @@ func TestParseConfig(t *testing.T) {
 		},
 		{
 			name: "short flags",
-			args: []string{"-l", "127.0.0.1:9999", "-p", "30", "-f", "/usr/sbin/fping", "-c", "10"},
+			args: []string{"-l", "127.0.0.1:9999", "-p", "30", "-f", "/usr/sbin/fping", "-c", "10", "-4"},
 			check: func(t *testing.T, cfg cliConfig) {
-				if cfg.Listen != "127.0.0.1:9999" || cfg.Period != 30 || cfg.Fping != "/usr/sbin/fping" || cfg.Count != 10 || cfg.TargetTTL != 90*time.Second {
+				if cfg.Listen != "127.0.0.1:9999" || cfg.Period != 30 || cfg.Fping != "/usr/sbin/fping" || cfg.Count != 10 || cfg.TargetTTL != 90*time.Second || cfg.IPFamily != IPv4 {
 					t.Errorf("unexpected cfg: %+v", cfg)
 				}
 			},
 		},
 		{
 			name: "long flags",
-			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--ping-interval=500ms", "--batch-size=25", "--target-ttl=45s", "--log-level=debug"},
+			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--ping-interval=500ms", "--batch-size=25", "--target-ttl=45s", "--ip-family=ipv6", "--log-level=debug"},
 			check: func(t *testing.T, cfg cliConfig) {
 				want := cliConfig{
 					Listen:       ":9100",
@@ -107,6 +108,7 @@ func TestParseConfig(t *testing.T) {
 					PingInterval: 500 * time.Millisecond,
 					BatchSize:    25,
 					TargetTTL:    45 * time.Second,
+					IPFamily:     IPv6,
 					LogLevel:     slog.LevelDebug,
 				}
 				if cfg != want {
@@ -145,6 +147,35 @@ func TestParseConfig(t *testing.T) {
 		{
 			name:    "ping-interval exceeds cycle budget",
 			args:    []string{"-p", "60", "-c", "20", "--ping-interval=2101ms"},
+			wantErr: true,
+		},
+		{
+			name: "ipv6 short flag",
+			args: []string{"-6"},
+			check: func(t *testing.T, cfg cliConfig) {
+				if cfg.IPFamily != IPv6 {
+					t.Errorf("IPFamily = %v, want ipv6", cfg.IPFamily)
+				}
+			},
+		},
+		{
+			name:    "mutually exclusive -4 and -6",
+			args:    []string{"-4", "-6"},
+			wantErr: true,
+		},
+		{
+			name:    "conflicting -4 and --ip-family=ipv6",
+			args:    []string{"-4", "--ip-family=ipv6"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid ip-family",
+			args:    []string{"--ip-family=ipv5"},
+			wantErr: true,
+		},
+		{
+			name:    "empty ip-family",
+			args:    []string{"--ip-family="},
 			wantErr: true,
 		},
 		{
@@ -494,6 +525,11 @@ func TestHTTPHandlers(t *testing.T) {
 		"/probe?target=[::1]",
 		"/probe?target=127.0.0.1&target=8.8.8.8",
 		"/probe?target=127.0.0.1&bad=%ZZ",
+		"/probe?target=127.0.0.1&family=",
+		"/probe?target=127.0.0.1&family=bogus",
+		"/probe?target=127.0.0.1&family=%20",
+		"/probe?target=127.0.0.1&family=ipv4&family=ipv6",
+		"/probe?target=127.0.0.1;family=ipv6",
 	} {
 		t.Run("invalid probe "+path, func(t *testing.T) {
 			rec := httptest.NewRecorder()
@@ -503,4 +539,36 @@ func TestHTTPHandlers(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("probe preserves CLI default IP family and supports override", func(t *testing.T) {
+		pmV4 := NewProbeManager(ProbeManagerConfig{
+			Period:        60 * time.Second,
+			Count:         3,
+			DefaultFamily: IPv4,
+			InitialDelay:  time.Hour,
+		}, stubProber{}, slog.New(slog.DiscardHandler))
+		t.Cleanup(pmV4.Close)
+		muxV4 := newServeMux(pmV4)
+
+		rec := httptest.NewRecorder()
+		muxV4.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/probe?target=example.com", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /probe?target=example.com status = %d, want 200", rec.Code)
+		}
+
+		rec = httptest.NewRecorder()
+		muxV4.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/probe?target=example.com&family=ipv6", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /probe?target=example.com&family=ipv6 status = %d, want 200", rec.Code)
+		}
+
+		pmV4.mu.RLock()
+		defer pmV4.mu.RUnlock()
+		if _, ok := pmV4.targets[targetKey{host: "example.com", family: IPv4}]; !ok {
+			t.Errorf("missing default IPv4 target in %v", pmV4.targets)
+		}
+		if _, ok := pmV4.targets[targetKey{host: "example.com", family: IPv6}]; !ok {
+			t.Errorf("missing override IPv6 target in %v", pmV4.targets)
+		}
+	})
 }
