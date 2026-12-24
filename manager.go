@@ -32,18 +32,54 @@ func defaultMinWaitForPeriod(period time.Duration) uint {
 	return defaultMinWait
 }
 
+// ProbeManagerConfig configures a ProbeManager.
+type ProbeManagerConfig struct {
+	Period       time.Duration
+	Count        uint
+	InitialDelay time.Duration
+}
+
 // ProbeManager owns registered targets and probes them periodically in
 // homogeneous fping batches.
 type ProbeManager struct {
+	cfg    ProbeManagerConfig
+	params ProbeParams
+	prober Prober
+	logger *slog.Logger
+
 	mu      sync.RWMutex
 	started bool
-	params  ProbeParams
-	prober  Prober
 	targets map[string]*Target
 }
 
-var pm = &ProbeManager{
-	targets: make(map[string]*Target),
+// NewProbeManager creates a ProbeManager backed by prober with no global state.
+func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger) *ProbeManager {
+	if prober == nil {
+		panic("exporter: nil prober")
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if cfg.Period <= 0 {
+		cfg.Period = 60 * time.Second
+	}
+	if cfg.Count == 0 {
+		cfg.Count = 20
+	}
+	if cfg.InitialDelay == 0 {
+		cfg.InitialDelay = startDelayMilliseconds * time.Millisecond
+	}
+	return &ProbeManager{
+		cfg: cfg,
+		params: ProbeParams{
+			period:  cfg.Period,
+			count:   cfg.Count,
+			minWait: defaultMinWaitForPeriod(cfg.Period),
+		},
+		prober:  prober,
+		logger:  logger,
+		targets: make(map[string]*Target),
+	}
 }
 
 // Target returns the Target for host, creating it on demand and lazily starting
@@ -58,29 +94,17 @@ func (m *ProbeManager) Target(host string) *Target {
 	}
 
 	m.mu.Lock()
-	if m.targets == nil {
-		m.targets = make(map[string]*Target)
-	}
 	t, ok = m.targets[host]
 	if !ok {
-		t = NewTarget(host)
+		t = NewTarget(host, m.logger)
 		m.targets[host] = t
 	}
 	if !m.started {
 		m.started = true
-		period := time.Duration(opts.Period) * time.Second
-		m.params = ProbeParams{
-			period:  period,
-			count:   opts.Count,
-			minWait: defaultMinWaitForPeriod(period),
-		}
-		if m.prober == nil {
-			m.prober = &ExecRunner{binaryPath: opts.Fping}
-		}
-		slog.Info("starting probe manager", "period", m.params.period, "count", m.params.count, "min_wait_ms", m.params.minWait)
+		m.logger.Info("starting probe manager", "period", m.params.period, "count", m.params.count, "min_wait_ms", m.params.minWait)
 		// Wait briefly before the first cycle so the initial burst of
 		// Prometheus scrapes registers targets together into one batched run.
-		go m.cycleRun(startDelayMilliseconds * time.Millisecond)
+		go m.cycleRun(m.cfg.InitialDelay)
 	}
 	m.mu.Unlock()
 	return t
@@ -118,10 +142,10 @@ func (m *ProbeManager) cycleRun(sleepTime time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), m.params.period)
 	defer cancel()
 
-	slog.Debug("starting probe cycle", "targets", len(hosts))
+	m.logger.Debug("starting probe cycle", "targets", len(hosts))
 	out, err := m.prober.Probe(ctx, m.params, hosts)
 	if err != nil {
-		slog.Error("probe cycle failed", "err", err)
+		m.logger.Error("probe cycle failed", "err", err)
 		return
 	}
 
@@ -185,7 +209,7 @@ func parseFpingOutput(r io.Reader) (fpingOutput, error) {
 
 func (m *ProbeManager) applyOutput(parsed fpingOutput) {
 	for _, diag := range parsed.diagnostics {
-		slog.Warn("fping diagnostic", "line", diag)
+		m.logger.Warn("fping diagnostic", "line", diag)
 	}
 
 	for host, measurements := range parsed.hosts {
@@ -193,7 +217,7 @@ func (m *ProbeManager) applyOutput(parsed fpingOutput) {
 		t, ok := m.targets[host]
 		m.mu.RUnlock()
 		if !ok {
-			slog.Warn("fping result for unknown target", "host", host)
+			m.logger.Warn("fping result for unknown target", "host", host)
 			continue
 		}
 		t.AddMeasurements(measurements)

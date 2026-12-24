@@ -42,14 +42,6 @@ type cliConfig struct {
 	Version  bool
 }
 
-// opts holds the active configuration for workers.
-var opts = cliConfig{
-	Listen: ":9605",
-	Period: 60,
-	Fping:  "fping",
-	Count:  20,
-}
-
 // --- Target Validation ---
 
 // validateHost verifies that a raw `?target=` value is a safe printable-ASCII
@@ -190,33 +182,34 @@ func landingHandler(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, landingPageHTML)
 }
 
-func probeHandler(w http.ResponseWriter, r *http.Request) {
-	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid query string: %v", err), http.StatusBadRequest)
-		return
-	}
-	if len(q["target"]) > 1 {
-		http.Error(w, "duplicate target parameter", http.StatusBadRequest)
-		return
-	}
-	host := q.Get("target")
-	if err := validateHost(host); err != nil {
-		http.Error(w, fmt.Sprintf("invalid target parameter: %v", err), http.StatusBadRequest)
-		return
-	}
+func newProbeHandler(pm *ProbeManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid query string: %v", err), http.StatusBadRequest)
+			return
+		}
+		if len(q["target"]) > 1 {
+			http.Error(w, "duplicate target parameter", http.StatusBadRequest)
+			return
+		}
+		host := q.Get("target")
+		if err := validateHost(host); err != nil {
+			http.Error(w, fmt.Sprintf("invalid target parameter: %v", err), http.StatusBadRequest)
+			return
+		}
 
-	target := pm.Target(host)
-
-	h := promhttp.HandlerFor(target.registry, promhttp.HandlerOpts{})
-	h.ServeHTTP(w, r)
+		target := pm.Target(host)
+		h := promhttp.HandlerFor(target.registry, promhttp.HandlerOpts{})
+		h.ServeHTTP(w, r)
+	}
 }
 
-func newServeMux() *http.ServeMux {
+func newServeMux(pm *ProbeManager) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", landingHandler)
 	mux.Handle("GET /metrics", promhttp.Handler())
-	mux.HandleFunc("GET /probe", probeHandler)
+	mux.HandleFunc("GET /probe", newProbeHandler(pm))
 	return mux
 }
 
@@ -240,22 +233,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	cfg.Fping = runner.binaryPath
-	opts = cfg
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
-	slog.SetDefault(logger)
+	pm := NewProbeManager(ProbeManagerConfig{
+		Period: time.Duration(cfg.Period) * time.Second,
+		Count:  cfg.Count,
+	}, runner, logger)
 
-	slog.Info("starting fping-exporter",
+	logger.Info("starting fping-exporter",
 		"version", buildVersion,
 		"listen", cfg.Listen,
 		"period_s", cfg.Period,
 		"count", cfg.Count,
-		"fping", cfg.Fping,
+		"fping", runner.binaryPath,
 	)
 
-	if err := http.ListenAndServe(cfg.Listen, newServeMux()); err != nil {
-		slog.Error("HTTP server failed", "err", err)
+	if err := http.ListenAndServe(cfg.Listen, newServeMux(pm)); err != nil {
+		logger.Error("HTTP server failed", "err", err)
 		return 1
 	}
 	return 0

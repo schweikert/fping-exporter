@@ -71,15 +71,12 @@ func TestDefaultMinWaitForPeriod(t *testing.T) {
 }
 
 func TestProbeManagerConcurrentTargetRegistrationAndResults(t *testing.T) {
-	origLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.DiscardHandler))
-	t.Cleanup(func() { slog.SetDefault(origLogger) })
-
-	m := &ProbeManager{
-		started: true,
-		params:  ProbeParams{period: 60 * time.Second, count: 3, minWait: 10},
-		targets: make(map[string]*Target),
-	}
+	m := NewProbeManager(ProbeManagerConfig{
+		Period:       60 * time.Second,
+		Count:        3,
+		InitialDelay: time.Hour,
+	}, stubProber{}, slog.New(slog.DiscardHandler))
+	m.started = true
 
 	var wg sync.WaitGroup
 	// Concurrent target registration (simulating /probe scrapes).

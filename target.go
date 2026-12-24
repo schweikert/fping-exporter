@@ -18,13 +18,16 @@ type Target struct {
 	measurements *Measurements
 }
 
-func NewTarget(host string) *Target {
+func NewTarget(host string, logger *slog.Logger) *Target {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	t := Target{
 		host:     host,
 		registry: prometheus.NewRegistry(),
 	}
 
-	slog.Info("registered new target", "host", host)
+	logger.Info("registered new target", "host", host)
 
 	t.registry.MustRegister(&t)
 
