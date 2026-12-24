@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -162,7 +165,7 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 	return cfg, nil
 }
 
-// --- HTTP Handlers ---
+// --- HTTP Handlers & Server Lifecycle ---
 
 const landingPageHTML = `<!DOCTYPE html>
 <html lang="en">
@@ -239,6 +242,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Period: time.Duration(cfg.Period) * time.Second,
 		Count:  cfg.Count,
 	}, runner, logger)
+	defer pm.Close()
+
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           newServeMux(pm),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	logger.Info("starting fping-exporter",
 		"version", buildVersion,
@@ -248,11 +264,32 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"fping", runner.binaryPath,
 	)
 
-	if err := http.ListenAndServe(cfg.Listen, newServeMux(pm)); err != nil {
-		logger.Error("HTTP server failed", "err", err)
-		return 1
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("HTTP server failed", "err", err)
+			return 1
+		}
+		return 0
+	case <-sigCtx.Done():
+		stop()
+		logger.Info("shutting down fping-exporter")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("HTTP server shutdown error", "err", err)
+			_ = srv.Close()
+		}
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("HTTP server failed during shutdown", "err", err)
+		}
+		return 0
 	}
-	return 0
 }
 
 func main() {

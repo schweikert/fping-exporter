@@ -6,11 +6,14 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -249,6 +252,110 @@ func TestRunExitCodes(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"--fping", fakeFping, "--listen", "127.0.0.1:99999"}, &stdout, &stderr); code != 1 {
 		t.Errorf("invalid listen port exit code = %d, want 1", code)
+	}
+}
+
+func TestRunGracefulShutdownHelper(t *testing.T) {
+	if os.Getenv("GO_WANT_RUN_HELPER") != "1" {
+		return
+	}
+	var args []string
+	for i, a := range os.Args {
+		if a == "--" {
+			args = os.Args[i+1:]
+			break
+		}
+	}
+	os.Exit(run(args, os.Stdout, os.Stderr))
+}
+
+func TestRunGracefulShutdownOnSIGTERM(t *testing.T) {
+	dir := t.TempDir()
+	fakeFping := filepath.Join(dir, "fping")
+	if err := os.WriteFile(fakeFping, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunGracefulShutdownHelper$", "--",
+		"--fping", fakeFping, "--listen", addr)
+	cmd.Env = append(os.Environ(), "GO_WANT_RUN_HELPER=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	var waited bool
+	var waitErr error
+	stopAndWait := func() {
+		if !waited {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			waitErr = <-waitCh
+			waited = true
+		}
+	}
+	t.Cleanup(stopAndWait)
+
+	client := &http.Client{Timeout: 200 * time.Millisecond}
+	ready := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-waitCh:
+			waited = true
+			t.Fatalf("server exited before becoming ready (%v); stderr:\n%s", err, stderr.String())
+		default:
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ready {
+		stopAndWait()
+		t.Fatalf("server did not become ready on %s; stderr:\n%s", addr, stderr.String())
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		stopAndWait()
+		t.Fatalf("Signal(SIGTERM): %v", err)
+	}
+
+	select {
+	case err := <-waitCh:
+		waited = true
+		if err != nil {
+			t.Fatalf("expected exit 0 on SIGTERM, got %v; stderr:\n%s", err, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		stopAndWait()
+		t.Fatalf("timed out waiting for SIGTERM graceful shutdown (waitErr=%v); stderr:\n%s", waitErr, stderr.String())
+	}
+
+	if !strings.Contains(stderr.String(), "shutting down fping-exporter") {
+		t.Errorf("stderr missing graceful shutdown log:\n%s", stderr.String())
 	}
 }
 
