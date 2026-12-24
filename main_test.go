@@ -264,6 +264,7 @@ func TestHTTPHandlers(t *testing.T) {
 		Count:        3,
 		InitialDelay: time.Hour,
 	}, stubProber{}, slog.New(slog.DiscardHandler))
+	t.Cleanup(pm.Close)
 	mux := newServeMux(pm)
 
 	t.Run("landing page", func(t *testing.T) {
