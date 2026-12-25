@@ -89,12 +89,23 @@ func checkExecutable(path string) error {
 	return nil
 }
 
+// --- Subprocess Runner ---
+
+const (
+	maxInterHostIntervalMs = 100
+	defaultPingTimeoutMs   = 2000
+	minPingTimeoutMs       = 100
+)
+
 // buildFpingArgs constructs the `fping` argument vector for a cycle.
 // It always places "--" immediately before host arguments so no target value
 // can ever be interpreted by fping as a command-line option.
 func buildFpingArgs(params ProbeParams, hosts []string) ([]string, error) {
 	if params.count < 1 || params.count > maxCount {
 		return nil, fmt.Errorf("probe count %d must be between 1 and %d", params.count, maxCount)
+	}
+	if len(hosts) == 0 {
+		return nil, errors.New("host list must not be empty")
 	}
 	for _, h := range hosts {
 		if err := validateHost(h); err != nil {
@@ -105,13 +116,32 @@ func buildFpingArgs(params ProbeParams, hosts []string) ([]string, error) {
 	// Budget 50% of the period across `count` rounds (`period * 500ms / count`)
 	// so all rounds plus final probe timeout and DNS lookups finish well before
 	// the next scrape.
-	packetIntervalMs := params.period.Milliseconds() / 2 / int64(params.count)
-	args := make([]string, 0, 8+len(hosts))
+	periodMs := params.period.Milliseconds()
+	cycleTimeoutMs := 9 * periodMs / 10
+	packetIntervalMs := periodMs / 2 / int64(params.count)
+	if packetIntervalMs < minPerHostIntervalMs {
+		return nil, fmt.Errorf("period %v with count %d yields per-host interval %dms (< %dms minimum)", params.period, params.count, packetIntervalMs, minPerHostIntervalMs)
+	}
+
+	// Spread -i across packetIntervalMs / len(hosts) (clamped to [1, 100]ms) so
+	// small batches avoid 10ms micro-bursts while large batches still fit within
+	// the per-round window. Pass explicit -t (up to 2000ms, clamped to remaining
+	// cycle headroom) so short periods (-p < RTT) do not drop high-latency
+	// replies (fping otherwise defaults timeout to min(-p, 2000ms)) while dead
+	// targets never overrun cycleTimeout.
+	interHostMs := min(max(packetIntervalMs/int64(len(hosts)), 1), maxInterHostIntervalMs)
+	roundMs := max(packetIntervalMs, int64(len(hosts))*interHostMs)
+	sendSpanMs := int64(params.count-1)*roundMs + int64(len(hosts)-1)*interHostMs
+	safetyMarginMs := max(int64(200), periodMs/10)
+	timeoutMs := min(int64(defaultPingTimeoutMs), max(int64(minPingTimeoutMs), cycleTimeoutMs-sendSpanMs-safetyMarginMs))
+
+	args := make([]string, 0, 10+len(hosts))
 	args = append(args,
 		"-q", // quiet
 		"-p", strconv.FormatInt(packetIntervalMs, 10),
 		"-C", strconv.FormatUint(uint64(params.count), 10),
-		"-i", strconv.FormatUint(uint64(params.minWait), 10),
+		"-i", strconv.FormatInt(interHostMs, 10),
+		"-t", strconv.FormatInt(timeoutMs, 10),
 		"--",
 	)
 	args = append(args, hosts...)
