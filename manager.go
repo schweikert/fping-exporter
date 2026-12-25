@@ -12,24 +12,13 @@ import (
 )
 
 const (
-	defaultMinWait         = 10
 	startDelayMilliseconds = 1000
 )
 
 // ProbeParams holds the fping invocation parameters shared across a probe batch.
 type ProbeParams struct {
-	period  time.Duration
-	count   uint
-	minWait uint
-}
-
-// defaultMinWaitForPeriod shortens the inter-packet interval for short scrape
-// periods so multi-target bursts still fit within the cycle budget.
-func defaultMinWaitForPeriod(period time.Duration) uint {
-	if period < 15*time.Second {
-		return 1
-	}
-	return defaultMinWait
+	period time.Duration
+	count  uint
 }
 
 // ProbeManagerConfig configures a ProbeManager.
@@ -79,9 +68,8 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 	return &ProbeManager{
 		cfg: cfg,
 		params: ProbeParams{
-			period:  cfg.Period,
-			count:   cfg.Count,
-			minWait: defaultMinWaitForPeriod(cfg.Period),
+			period: cfg.Period,
+			count:  cfg.Count,
 		},
 		prober:  prober,
 		logger:  logger,
@@ -114,7 +102,6 @@ func (m *ProbeManager) Target(host string) *Target {
 		m.logger.Info("starting probe manager",
 			"period", m.params.period,
 			"count", m.params.count,
-			"min_wait_ms", m.params.minWait,
 		)
 		m.wg.Add(1)
 		go func() {

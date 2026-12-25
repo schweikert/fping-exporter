@@ -94,15 +94,6 @@ func TestParseFpingOutput(t *testing.T) {
 	}
 }
 
-func TestDefaultMinWaitForPeriod(t *testing.T) {
-	if got := defaultMinWaitForPeriod(60 * time.Second); got != defaultMinWait {
-		t.Errorf("defaultMinWaitForPeriod(60s) = %d, want %d", got, defaultMinWait)
-	}
-	if got := defaultMinWaitForPeriod(10 * time.Second); got != 1 {
-		t.Errorf("defaultMinWaitForPeriod(10s) = %d, want 1", got)
-	}
-}
-
 func TestProbeManagerGracefulShutdownCancelsInFlightProbe(t *testing.T) {
 	started := make(chan struct{})
 	canceled := make(chan struct{})
