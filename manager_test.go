@@ -215,6 +215,94 @@ func TestProbeManagerBatching(t *testing.T) {
 	})
 }
 
+func TestProbeManagerDeterministicSortedBatchOrder(t *testing.T) {
+	prober := &fakeProber{}
+	pm := NewProbeManager(ProbeManagerConfig{
+		Period:       60 * time.Second,
+		Count:        3,
+		BatchSize:    3,
+		TargetTTL:    3 * 60 * time.Second,
+		InitialDelay: time.Hour,
+	}, prober, slog.New(slog.DiscardHandler))
+	t.Cleanup(pm.Close)
+
+	for _, host := range []string{"e.test", "b.test", "d.test", "a.test", "c.test"} {
+		pm.Target(host, IPAny)
+	}
+	for _, host := range []string{"v4-b.test", "v4-a.test"} {
+		pm.Target(host, IPv4)
+	}
+	for _, host := range []string{"v6-b.test", "v6-a.test"} {
+		pm.Target(host, IPv6)
+	}
+
+	wantAny1 := []string{"a.test", "b.test", "c.test"}
+	wantAny2 := []string{"d.test", "e.test"}
+	wantV4 := []string{"v4-a.test", "v4-b.test"}
+	wantV6 := []string{"v6-a.test", "v6-b.test"}
+
+	for cycle := range 5 {
+		prober.mu.Lock()
+		prober.calls = nil
+		prober.mu.Unlock()
+
+		pm.runCycle(t.Context())
+
+		prober.mu.Lock()
+		calls := slices.Clone(prober.calls)
+		prober.mu.Unlock()
+		if len(calls) != 4 {
+			t.Fatalf("cycle %d: got %d batches, want 4: %+v", cycle, len(calls), calls)
+		}
+
+		var gotAny1, gotAny2, gotV4, gotV6 []string
+		for _, c := range calls {
+			switch c.family {
+			case IPAny:
+				switch len(c.hosts) {
+				case 3:
+					if gotAny1 != nil {
+						t.Fatalf("cycle %d: duplicate 3-host IPAny batch: %v and %v", cycle, gotAny1, c.hosts)
+					}
+					gotAny1 = c.hosts
+				case 2:
+					if gotAny2 != nil {
+						t.Fatalf("cycle %d: duplicate 2-host IPAny batch: %v and %v", cycle, gotAny2, c.hosts)
+					}
+					gotAny2 = c.hosts
+				default:
+					t.Fatalf("cycle %d: unexpected IPAny batch size %d: %v", cycle, len(c.hosts), c.hosts)
+				}
+			case IPv4:
+				if gotV4 != nil {
+					t.Fatalf("cycle %d: duplicate IPv4 batch: %v and %v", cycle, gotV4, c.hosts)
+				}
+				gotV4 = c.hosts
+			case IPv6:
+				if gotV6 != nil {
+					t.Fatalf("cycle %d: duplicate IPv6 batch: %v and %v", cycle, gotV6, c.hosts)
+				}
+				gotV6 = c.hosts
+			default:
+				t.Fatalf("cycle %d: unexpected family %v: %v", cycle, c.family, c.hosts)
+			}
+		}
+
+		if !slices.Equal(gotAny1, wantAny1) {
+			t.Errorf("cycle %d IPAny batch 1 = %v, want %v", cycle, gotAny1, wantAny1)
+		}
+		if !slices.Equal(gotAny2, wantAny2) {
+			t.Errorf("cycle %d IPAny batch 2 = %v, want %v", cycle, gotAny2, wantAny2)
+		}
+		if !slices.Equal(gotV4, wantV4) {
+			t.Errorf("cycle %d IPv4 batch = %v, want %v", cycle, gotV4, wantV4)
+		}
+		if !slices.Equal(gotV6, wantV6) {
+			t.Errorf("cycle %d IPv6 batch = %v, want %v", cycle, gotV6, wantV6)
+		}
+	}
+}
+
 func TestProbeManagerGracefulShutdownCancelsInFlightProbe(t *testing.T) {
 	started := make(chan struct{})
 	canceled := make(chan struct{})
