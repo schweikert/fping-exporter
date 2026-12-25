@@ -37,12 +37,13 @@ var (
 
 // cliConfig holds parsed and validated command-line options.
 type cliConfig struct {
-	Listen   string
-	Period   uint
-	Fping    string
-	Count    uint
-	LogLevel slog.Level
-	Version  bool
+	Listen       string
+	Period       uint
+	Fping        string
+	Count        uint
+	PingInterval time.Duration
+	LogLevel     slog.Level
+	Version      bool
 }
 
 // --- Target Validation ---
@@ -107,21 +108,23 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 
 	fs.StringVar(&cfg.Listen, "l", cfg.Listen, "Listen address (`[HOST]:PORT`)")
 	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "Listen address (`[HOST]:PORT`)")
-	fs.UintVar(&cfg.Period, "p", cfg.Period, "Probe period in seconds, should match Prometheus scrape interval (`SECS`)")
-	fs.UintVar(&cfg.Period, "period", cfg.Period, "Probe period in seconds, should match Prometheus scrape interval (`SECS`)")
+	fs.UintVar(&cfg.Period, "p", cfg.Period, "Probe cycle period in seconds, should match Prometheus scrape interval (`SECS`)")
+	fs.UintVar(&cfg.Period, "period", cfg.Period, "Probe cycle period in seconds, should match Prometheus scrape interval (`SECS`)")
 	fs.StringVar(&cfg.Fping, "f", cfg.Fping, "Path or name of the fping binary (`PATH`)")
 	fs.StringVar(&cfg.Fping, "fping", cfg.Fping, "Path or name of the fping binary (`PATH`)")
 	fs.UintVar(&cfg.Count, "c", cfg.Count, "Number of pings to send each period (`N`)")
 	fs.UintVar(&cfg.Count, "count", cfg.Count, "Number of pings to send each period (`N`)")
+	fs.DurationVar(&cfg.PingInterval, "ping-interval", 0, "Interval between pings to a target, >= 10ms (default min(period/2/count, 1s))")
 	fs.StringVar(&logLevelStr, "log-level", logLevelStr, "Log level (`debug|info|warn|error`)")
 	fs.BoolVar(&cfg.Version, "version", false, "Show version and exit")
 
 	writeUsage := func() {
 		_, _ = fmt.Fprintf(stderr, "Usage: fping-exporter [options]\n\nOptions:\n")
 		_, _ = fmt.Fprintf(stderr, "  -l, --listen [HOST]:PORT   Listen address (default %q)\n", ":9605")
-		_, _ = fmt.Fprintf(stderr, "  -p, --period SECS          Period in seconds, >= 2 (default 60)\n")
+		_, _ = fmt.Fprintf(stderr, "  -p, --period SECS          Probe cycle period in seconds, >= 2 (default 60)\n")
 		_, _ = fmt.Fprintf(stderr, "  -f, --fping PATH           Fping binary name or path (default %q)\n", "fping")
 		_, _ = fmt.Fprintf(stderr, "  -c, --count N              Number of pings per period, 1..%d (default 20)\n", maxCount)
+		_, _ = fmt.Fprintf(stderr, "      --ping-interval DUR    Interval between pings to a target, >= 10ms (default min(period/2/count, 1s))\n")
 		_, _ = fmt.Fprintf(stderr, "      --log-level LEVEL      Log level: debug, info, warn, error (default %q)\n", "info")
 		_, _ = fmt.Fprintf(stderr, "      --version              Show version and exit\n")
 		_, _ = fmt.Fprintf(stderr, "  -h, --help                 Show this help message and exit\n")
@@ -156,10 +159,15 @@ func parseConfig(args []string, stderr io.Writer) (cliConfig, error) {
 		return cfg, fmt.Errorf("invalid count %d: must be between 1 and %d", cfg.Count, maxCount)
 	}
 
+	pingIntervalSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "ping-interval" {
+			pingIntervalSet = true
+		}
+	})
 	period := time.Duration(cfg.Period) * time.Second
-	packetIntervalMs := uint64(period.Milliseconds()/2) / uint64(cfg.Count)
-	if packetIntervalMs < minPerHostIntervalMs {
-		return cfg, fmt.Errorf("period %ds with count %d yields per-host interval %dms (< %dms minimum)", cfg.Period, cfg.Count, packetIntervalMs, minPerHostIntervalMs)
+	if _, err := resolvePingIntervalMs(period, cfg.Count, cfg.PingInterval, pingIntervalSet); err != nil {
+		return cfg, err
 	}
 
 	return cfg, nil
@@ -238,9 +246,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	period := time.Duration(cfg.Period) * time.Second
 	pm := NewProbeManager(ProbeManagerConfig{
-		Period: time.Duration(cfg.Period) * time.Second,
-		Count:  cfg.Count,
+		Period:       period,
+		Count:        cfg.Count,
+		PingInterval: cfg.PingInterval,
 	}, runner, logger)
 	defer pm.Close()
 
@@ -261,6 +271,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"listen", cfg.Listen,
 		"period_s", cfg.Period,
 		"count", cfg.Count,
+		"ping_interval_ms", pingIntervalMillis(period, cfg.Count, cfg.PingInterval),
 		"fping", runner.binaryPath,
 	)
 
