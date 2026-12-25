@@ -17,14 +17,16 @@ const (
 
 // ProbeParams holds the fping invocation parameters shared across a probe batch.
 type ProbeParams struct {
-	period time.Duration
-	count  uint
+	period       time.Duration
+	count        uint
+	pingInterval time.Duration
 }
 
 // ProbeManagerConfig configures a ProbeManager.
 type ProbeManagerConfig struct {
 	Period       time.Duration
 	Count        uint
+	PingInterval time.Duration
 	InitialDelay time.Duration
 }
 
@@ -61,6 +63,9 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 	if cfg.Count == 0 {
 		cfg.Count = 20
 	}
+	if cfg.PingInterval < 0 {
+		cfg.PingInterval = 0
+	}
 	if cfg.InitialDelay == 0 {
 		cfg.InitialDelay = startDelayMilliseconds * time.Millisecond
 	}
@@ -68,8 +73,9 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 	return &ProbeManager{
 		cfg: cfg,
 		params: ProbeParams{
-			period: cfg.Period,
-			count:  cfg.Count,
+			period:       cfg.Period,
+			count:        cfg.Count,
+			pingInterval: cfg.PingInterval,
 		},
 		prober:  prober,
 		logger:  logger,
@@ -102,6 +108,7 @@ func (m *ProbeManager) Target(host string) *Target {
 		m.logger.Info("starting probe manager",
 			"period", m.params.period,
 			"count", m.params.count,
+			"ping_interval_ms", pingIntervalMillis(m.params.period, m.params.count, m.params.pingInterval),
 		)
 		m.wg.Add(1)
 		go func() {
