@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var fpingFallbackDirs = []string{
@@ -92,10 +93,34 @@ func checkExecutable(path string) error {
 // --- Subprocess Runner ---
 
 const (
+	defaultMaxPingInterval = time.Second
 	maxInterHostIntervalMs = 100
 	defaultPingTimeoutMs   = 2000
 	minPingTimeoutMs       = 100
 )
+
+// defaultPingInterval returns the default per-target ping interval (fping -p):
+// min(period/2/count, 1s), truncated to whole milliseconds, or 0 if invalid.
+func defaultPingInterval(period time.Duration, count uint) time.Duration {
+	if period <= 0 || count == 0 {
+		return 0
+	}
+	return min((period / 2 / time.Duration(count)).Truncate(time.Millisecond), defaultMaxPingInterval)
+}
+
+// checkPingInterval returns an error if interval is below minPingInterval
+// (10ms) or if count rounds exceed 70% of period.
+func checkPingInterval(period time.Duration, count uint, interval time.Duration) error {
+	if interval < minPingInterval {
+		return fmt.Errorf("ping-interval %v (period %v, count %d) is below %v minimum", interval, period, count, minPingInterval)
+	}
+	budget := 7 * (period / 10)
+	maxInterval := (budget / time.Duration(count)).Truncate(time.Millisecond)
+	if interval > maxInterval {
+		return fmt.Errorf("ping-interval %v with count %d exceeds %v cycle budget for period %v", interval, count, budget, period)
+	}
+	return nil
+}
 
 // buildFpingArgs constructs the `fping` argument vector for a cycle.
 // It always places "--" immediately before host arguments so no target value
@@ -113,24 +138,27 @@ func buildFpingArgs(params ProbeParams, hosts []string) ([]string, error) {
 		}
 	}
 
-	// Budget 50% of the period across `count` rounds (`period * 500ms / count`)
-	// so all rounds plus final probe timeout and DNS lookups finish well before
-	// the next scrape.
+	interval := params.pingInterval
+	if interval == 0 {
+		interval = defaultPingInterval(params.period, params.count)
+	} else if interval > 0 {
+		interval = interval.Truncate(time.Millisecond)
+	}
+	if err := checkPingInterval(params.period, params.count, interval); err != nil {
+		return nil, err
+	}
+	pingIntervalMs := interval.Milliseconds()
 	periodMs := params.period.Milliseconds()
 	cycleTimeoutMs := 9 * periodMs / 10
-	packetIntervalMs := periodMs / 2 / int64(params.count)
-	if packetIntervalMs < minPerHostIntervalMs {
-		return nil, fmt.Errorf("period %v with count %d yields per-host interval %dms (< %dms minimum)", params.period, params.count, packetIntervalMs, minPerHostIntervalMs)
-	}
 
-	// Spread -i across packetIntervalMs / len(hosts) (clamped to [1, 100]ms) so
+	// Spread -i across pingIntervalMs / len(hosts) (clamped to [1, 100]ms) so
 	// small batches avoid 10ms micro-bursts while large batches still fit within
 	// the per-round window. Pass explicit -t (up to 2000ms, clamped to remaining
 	// cycle headroom) so short periods (-p < RTT) do not drop high-latency
 	// replies (fping otherwise defaults timeout to min(-p, 2000ms)) while dead
 	// targets never overrun cycleTimeout.
-	interHostMs := min(max(packetIntervalMs/int64(len(hosts)), 1), maxInterHostIntervalMs)
-	roundMs := max(packetIntervalMs, int64(len(hosts))*interHostMs)
+	interHostMs := min(max(pingIntervalMs/int64(len(hosts)), 1), maxInterHostIntervalMs)
+	roundMs := max(pingIntervalMs, int64(len(hosts))*interHostMs)
 	sendSpanMs := int64(params.count-1)*roundMs + int64(len(hosts)-1)*interHostMs
 	safetyMarginMs := max(int64(200), periodMs/10)
 	timeoutMs := min(int64(defaultPingTimeoutMs), max(int64(minPingTimeoutMs), cycleTimeoutMs-sendSpanMs-safetyMarginMs))
@@ -138,7 +166,7 @@ func buildFpingArgs(params ProbeParams, hosts []string) ([]string, error) {
 	args := make([]string, 0, 10+len(hosts))
 	args = append(args,
 		"-q", // quiet
-		"-p", strconv.FormatInt(packetIntervalMs, 10),
+		"-p", strconv.FormatInt(pingIntervalMs, 10),
 		"-C", strconv.FormatUint(uint64(params.count), 10),
 		"-i", strconv.FormatInt(interHostMs, 10),
 		"-t", strconv.FormatInt(timeoutMs, 10),
