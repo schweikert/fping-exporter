@@ -235,10 +235,22 @@ func TestBuildFpingArgs(t *testing.T) {
 		wantPrefix []string
 	}{
 		{
-			name:       "60s/20 2 hosts",
+			name:       "60s/20 2 hosts caps -p at 1000",
 			params:     ProbeParams{period: 60 * time.Second, count: 20},
 			hosts:      []string{"127.0.0.1", "::1"},
-			wantPrefix: []string{"-q", "-p", "1500", "-C", "20", "-i", "100", "-t", "2000", "--"},
+			wantPrefix: []string{"-q", "-p", "1000", "-C", "20", "-i", "100", "-t", "2000", "--"},
+		},
+		{
+			name:       "300s/20 14 hosts caps -p at 1000 and spreads -i to 71",
+			params:     ProbeParams{period: 300 * time.Second, count: 20},
+			hosts:      makeHosts(14),
+			wantPrefix: []string{"-q", "-p", "1000", "-C", "20", "-i", "71", "-t", "2000", "--"},
+		},
+		{
+			name:       "60s/20 custom 500ms pingInterval",
+			params:     ProbeParams{period: 60 * time.Second, count: 20, pingInterval: 500 * time.Millisecond},
+			hosts:      makeHosts(10),
+			wantPrefix: []string{"-q", "-p", "500", "-C", "20", "-i", "50", "-t", "2000", "--"},
 		},
 		{
 			name:       "10s/20 7 hosts spreads -i and keeps -t 2000",
@@ -294,7 +306,13 @@ func TestBuildFpingArgs(t *testing.T) {
 		t.Error("buildFpingArgs with empty hosts succeeded, want error")
 	}
 	if _, err := buildFpingArgs(ProbeParams{period: 2 * time.Second, count: 200}, []string{"127.0.0.1"}); err == nil {
-		t.Error("buildFpingArgs with packetIntervalMs < minPerHostIntervalMs succeeded, want error")
+		t.Error("buildFpingArgs with default pingInterval < minPingInterval succeeded, want error")
+	}
+	if _, err := buildFpingArgs(ProbeParams{period: 60 * time.Second, count: 20, pingInterval: 5 * time.Millisecond}, []string{"127.0.0.1"}); err == nil {
+		t.Error("buildFpingArgs with pingInterval < minPingInterval succeeded, want error")
+	}
+	if _, err := buildFpingArgs(ProbeParams{period: 60 * time.Second, count: 20, pingInterval: 2500 * time.Millisecond}, []string{"127.0.0.1"}); err == nil {
+		t.Error("buildFpingArgs with pingInterval exceeding cycle budget succeeded, want error")
 	}
 
 	t.Run("cycle deadline invariant across periods", func(t *testing.T) {
@@ -303,52 +321,63 @@ func TestBuildFpingArgs(t *testing.T) {
 			15 * time.Second, 30 * time.Second, 60 * time.Second, 300 * time.Second,
 		}
 		counts := []uint{1, 5, 8, 20, 50, 100}
+		customs := []time.Duration{0, 10 * time.Millisecond, 250 * time.Millisecond, time.Second}
+		tested := 0
 		for _, period := range periods {
 			for _, count := range counts {
-				packetIntervalMs := period.Milliseconds() / 2 / int64(count)
-				if packetIntervalMs < minPerHostIntervalMs {
-					continue
-				}
-				params := ProbeParams{period: period, count: count}
-				maxHosts := int(min(packetIntervalMs, 100))
-				hostCounts := []int{1, 2, 7, maxHosts / 2, maxHosts}
-				for _, n := range hostCounts {
-					if n < 1 || n > maxHosts {
+				for _, custom := range customs {
+					interval := custom
+					if interval == 0 {
+						interval = min((period / 2 / time.Duration(count)).Truncate(time.Millisecond), time.Second)
+					}
+					if interval < minPingInterval || time.Duration(count)*interval > 7*(period/10) {
 						continue
 					}
-					args, err := buildFpingArgs(params, makeHosts(n))
-					if err != nil {
-						t.Fatalf("buildFpingArgs(period=%v, count=%d, hosts=%d): %v", period, count, n, err)
-					}
-					var pMs, iMs, tMs int64
-					for idx := 0; idx+1 < len(args); idx++ {
-						switch args[idx] {
-						case "-p":
-							pMs, _ = strconv.ParseInt(args[idx+1], 10, 64)
-						case "-i":
-							iMs, _ = strconv.ParseInt(args[idx+1], 10, 64)
-						case "-t":
-							tMs, _ = strconv.ParseInt(args[idx+1], 10, 64)
+					params := ProbeParams{period: period, count: count, pingInterval: custom}
+					maxHosts := int(min(interval.Milliseconds(), 100))
+					hostCounts := []int{1, 2, 7, maxHosts / 2, maxHosts}
+					for _, n := range hostCounts {
+						if n < 1 || n > maxHosts {
+							continue
 						}
-					}
-					if iMs < 1 || iMs > maxInterHostIntervalMs {
-						t.Errorf("period=%v count=%d hosts=%d: -i=%d outside [1, %d]", period, count, n, iMs, maxInterHostIntervalMs)
-					}
-					if tMs < minPingTimeoutMs || tMs > defaultPingTimeoutMs {
-						t.Errorf("period=%v count=%d hosts=%d: -t=%d outside [%d, %d]", period, count, n, tMs, minPingTimeoutMs, defaultPingTimeoutMs)
-					}
-					if int64(n)*iMs > pMs {
-						t.Errorf("period=%v count=%d hosts=%d: n*iMs (%d) > pMs (%d)", period, count, n, int64(n)*iMs, pMs)
-					}
-					roundMs := max(pMs, int64(n)*iMs)
-					sendSpanMs := int64(count-1)*roundMs + int64(n-1)*iMs
-					cycleTimeoutMs := 9 * period.Milliseconds() / 10
-					if sendSpanMs+tMs >= cycleTimeoutMs {
-						t.Errorf("period=%v count=%d hosts=%d: sendSpanMs(%d) + timeoutMs(%d) >= cycleTimeoutMs(%d)",
-							period, count, n, sendSpanMs, tMs, cycleTimeoutMs)
+						tested++
+						args, err := buildFpingArgs(params, makeHosts(n))
+						if err != nil {
+							t.Fatalf("buildFpingArgs(period=%v, count=%d, custom=%v, hosts=%d): %v", period, count, custom, n, err)
+						}
+						var pMs, iMs, tMs int64
+						for idx := 0; idx+1 < len(args); idx++ {
+							switch args[idx] {
+							case "-p":
+								pMs, _ = strconv.ParseInt(args[idx+1], 10, 64)
+							case "-i":
+								iMs, _ = strconv.ParseInt(args[idx+1], 10, 64)
+							case "-t":
+								tMs, _ = strconv.ParseInt(args[idx+1], 10, 64)
+							}
+						}
+						if iMs < 1 || iMs > maxInterHostIntervalMs {
+							t.Errorf("period=%v count=%d custom=%v hosts=%d: -i=%d outside [1, %d]", period, count, custom, n, iMs, maxInterHostIntervalMs)
+						}
+						if tMs < minPingTimeoutMs || tMs > defaultPingTimeoutMs {
+							t.Errorf("period=%v count=%d custom=%v hosts=%d: -t=%d outside [%d, %d]", period, count, custom, n, tMs, minPingTimeoutMs, defaultPingTimeoutMs)
+						}
+						if int64(n)*iMs > pMs {
+							t.Errorf("period=%v count=%d custom=%v hosts=%d: n*iMs (%d) > pMs (%d)", period, count, custom, n, int64(n)*iMs, pMs)
+						}
+						roundMs := max(pMs, int64(n)*iMs)
+						sendSpanMs := int64(count-1)*roundMs + int64(n-1)*iMs
+						cycleTimeoutMs := 9 * period.Milliseconds() / 10
+						if sendSpanMs+tMs >= cycleTimeoutMs {
+							t.Errorf("period=%v count=%d custom=%v hosts=%d: sendSpanMs(%d) + timeoutMs(%d) >= cycleTimeoutMs(%d)",
+								period, count, custom, n, sendSpanMs, tMs, cycleTimeoutMs)
+						}
 					}
 				}
 			}
+		}
+		if tested == 0 {
+			t.Fatal("no period/count/custom combinations tested")
 		}
 	})
 }

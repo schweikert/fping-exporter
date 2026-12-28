@@ -71,8 +71,16 @@ func TestParseConfig(t *testing.T) {
 			name: "defaults",
 			args: nil,
 			check: func(t *testing.T, cfg cliConfig) {
-				if cfg.Listen != ":9605" || cfg.Period != 60 || cfg.Fping != "fping" || cfg.Count != 20 || cfg.LogLevel != slog.LevelInfo {
-					t.Errorf("unexpected defaults: %+v", cfg)
+				want := cliConfig{
+					Listen:       ":9605",
+					Period:       60,
+					Fping:        "fping",
+					Count:        20,
+					PingInterval: time.Second,
+					LogLevel:     slog.LevelInfo,
+				}
+				if cfg != want {
+					t.Errorf("got %+v, want %+v", cfg, want)
 				}
 			},
 		},
@@ -87,12 +95,53 @@ func TestParseConfig(t *testing.T) {
 		},
 		{
 			name: "long flags",
-			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--log-level=debug"},
+			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--ping-interval=500ms", "--log-level=debug"},
 			check: func(t *testing.T, cfg cliConfig) {
-				if cfg.Listen != ":9100" || cfg.Period != 10 || cfg.Fping != "/usr/local/bin/fping" || cfg.Count != 5 || cfg.LogLevel != slog.LevelDebug {
-					t.Errorf("unexpected cfg: %+v", cfg)
+				want := cliConfig{
+					Listen:       ":9100",
+					Period:       10,
+					Fping:        "/usr/local/bin/fping",
+					Count:        5,
+					PingInterval: 500 * time.Millisecond,
+					LogLevel:     slog.LevelDebug,
+				}
+				if cfg != want {
+					t.Errorf("got %+v, want %+v", cfg, want)
 				}
 			},
+		},
+		{
+			name: "ping-interval at 10ms lower bound",
+			args: []string{"-p", "10", "-c", "550", "--ping-interval=10ms"},
+			check: func(t *testing.T, cfg cliConfig) {
+				if cfg.PingInterval != 10*time.Millisecond {
+					t.Errorf("PingInterval = %v, want 10ms", cfg.PingInterval)
+				}
+			},
+		},
+		{
+			name: "ping-interval at budget ceiling",
+			args: []string{"-p", "60", "-c", "20", "--ping-interval=2100ms"},
+			check: func(t *testing.T, cfg cliConfig) {
+				if cfg.PingInterval != 2100*time.Millisecond {
+					t.Errorf("PingInterval = %v, want 2100ms", cfg.PingInterval)
+				}
+			},
+		},
+		{
+			name:    "ping-interval zero",
+			args:    []string{"--ping-interval=0s"},
+			wantErr: true,
+		},
+		{
+			name:    "ping-interval below 10ms",
+			args:    []string{"--ping-interval=5ms"},
+			wantErr: true,
+		},
+		{
+			name:    "ping-interval exceeds cycle budget",
+			args:    []string{"-p", "60", "-c", "20", "--ping-interval=2101ms"},
+			wantErr: true,
 		},
 		{
 			name: "version flag",
@@ -218,8 +267,8 @@ func TestRunExitCodes(t *testing.T) {
 	if code := run([]string{"--help"}, &stdout, &stderr); code != 0 {
 		t.Errorf("--help exit code = %d, want 0", code)
 	}
-	if !strings.Contains(stderr.String(), "Usage: fping-exporter") {
-		t.Errorf("--help stderr = %q, want usage text", stderr.String())
+	if !strings.Contains(stderr.String(), "Usage: fping-exporter") || !strings.Contains(stderr.String(), "--ping-interval DUR") {
+		t.Errorf("--help stderr = %q, want usage text with --ping-interval DUR", stderr.String())
 	}
 
 	stdout.Reset()
