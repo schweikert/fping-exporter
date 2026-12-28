@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -31,11 +32,27 @@ func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
 	}
 }
 
+type fakeProbeCall struct {
+	hosts    []string
+	deadline time.Time
+}
+
 type fakeProber struct {
-	fn func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error)
+	mu    sync.Mutex
+	calls []fakeProbeCall
+	fn    func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error)
 }
 
 func (f *fakeProber) Probe(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+	deadline, _ := ctx.Deadline()
+
+	f.mu.Lock()
+	f.calls = append(f.calls, fakeProbeCall{
+		hosts:    slices.Clone(hosts),
+		deadline: deadline,
+	})
+	f.mu.Unlock()
+
 	if f.fn != nil {
 		return f.fn(ctx, params, hosts)
 	}
@@ -92,6 +109,108 @@ func TestParseFpingOutput(t *testing.T) {
 	if !strings.Contains(out.diagnostics[2], "notanumber") {
 		t.Errorf("diagnostics[2] = %q, want malformed measurement diagnostic", out.diagnostics[2])
 	}
+}
+
+func TestProbeManagerBatching(t *testing.T) {
+	t.Run("splits targets across concurrent batches with shared cycle deadline", func(t *testing.T) {
+		var barrierMu sync.Mutex
+		inFlight := 0
+		allInFlight := make(chan struct{})
+		prober := &fakeProber{
+			fn: func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+				barrierMu.Lock()
+				inFlight++
+				if inFlight == 3 {
+					close(allInFlight)
+				}
+				barrierMu.Unlock()
+				select {
+				case <-allInFlight:
+				case <-ctx.Done():
+					return fpingOutput{}, ctx.Err()
+				}
+				return fakeOutput(hosts, "10.0 20.0 30.0"), nil
+			},
+		}
+		pm := NewProbeManager(ProbeManagerConfig{
+			Period:       2 * time.Second,
+			Count:        3,
+			BatchSize:    3,
+			InitialDelay: time.Hour,
+		}, prober, slog.New(slog.DiscardHandler))
+		t.Cleanup(pm.Close)
+
+		targets := make([]*Target, 7)
+		for i := range targets {
+			targets[i] = pm.Target(fmt.Sprintf("host-%d.example", i))
+		}
+
+		pm.runCycle(t.Context())
+
+		prober.mu.Lock()
+		calls := slices.Clone(prober.calls)
+		prober.mu.Unlock()
+
+		if len(calls) != 3 {
+			t.Fatalf("batch calls = %d, want 3 (7 targets / batch size 3)", len(calls))
+		}
+
+		seen := make(map[string]bool)
+		firstDeadline := calls[0].deadline
+		if firstDeadline.IsZero() {
+			t.Fatal("expected non-zero shared cycleCtx deadline")
+		}
+		for _, c := range calls {
+			if len(c.hosts) > 3 {
+				t.Errorf("batch size %d exceeded limit 3: %v", len(c.hosts), c.hosts)
+			}
+			if !c.deadline.Equal(firstDeadline) {
+				t.Errorf("batch deadline %v != shared cycleCtx deadline %v", c.deadline, firstDeadline)
+			}
+			for _, h := range c.hosts {
+				if seen[h] {
+					t.Errorf("duplicate host %q across batches", h)
+				}
+				seen[h] = true
+			}
+		}
+		if len(seen) != 7 {
+			t.Errorf("total probed hosts = %d, want 7", len(seen))
+		}
+		for i, tgt := range targets {
+			tgt.mu.RLock()
+			gotM := tgt.measurements
+			tgt.mu.RUnlock()
+			if gotM == nil || gotM.RTTCount() != 3 {
+				t.Errorf("target %d measurements = %+v, want 3 RTTs", i, gotM)
+			}
+		}
+	})
+
+	t.Run("clamps BatchSize to ping interval", func(t *testing.T) {
+		tests := []struct {
+			name string
+			cfg  ProbeManagerConfig
+			want int
+		}{
+			{"default 100 on 60s/20", ProbeManagerConfig{Period: 60 * time.Second, Count: 20}, 100},
+			{"60s/20 caps 2000 at 1000", ProbeManagerConfig{Period: 60 * time.Second, Count: 20, BatchSize: 2000}, 1000},
+			{"300s/20 caps 2000 at 1000", ProbeManagerConfig{Period: 300 * time.Second, Count: 20, BatchSize: 2000}, 1000},
+			{"60s/20 custom 2s allows 2000", ProbeManagerConfig{Period: 60 * time.Second, Count: 20, PingInterval: 2 * time.Second, BatchSize: 2500}, 2000},
+			{"15s/20 keeps default 100", ProbeManagerConfig{Period: 15 * time.Second, Count: 20, BatchSize: 100}, 100},
+			{"15s/20 clamps 500 to 375", ProbeManagerConfig{Period: 15 * time.Second, Count: 20, BatchSize: 500}, 375},
+			{"2s/20 clamps 100 to 50", ProbeManagerConfig{Period: 2 * time.Second, Count: 20, BatchSize: 100}, 50},
+			{"60s/20 custom 25ms clamps 100 to 25", ProbeManagerConfig{Period: 60 * time.Second, Count: 20, PingInterval: 25 * time.Millisecond, BatchSize: 100}, 25},
+		}
+		for _, tc := range tests {
+			tc.cfg.InitialDelay = time.Hour
+			pm := NewProbeManager(tc.cfg, &fakeProber{}, slog.New(slog.DiscardHandler))
+			pm.Close()
+			if pm.cfg.BatchSize != tc.want {
+				t.Errorf("%s: BatchSize = %d, want %d", tc.name, pm.cfg.BatchSize, tc.want)
+			}
+		}
+	})
 }
 
 func TestProbeManagerGracefulShutdownCancelsInFlightProbe(t *testing.T) {

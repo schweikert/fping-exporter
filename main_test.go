@@ -77,6 +77,7 @@ func TestParseConfig(t *testing.T) {
 					Fping:        "fping",
 					Count:        20,
 					PingInterval: time.Second,
+					BatchSize:    defaultBatchSize,
 					LogLevel:     slog.LevelInfo,
 				}
 				if cfg != want {
@@ -95,7 +96,7 @@ func TestParseConfig(t *testing.T) {
 		},
 		{
 			name: "long flags",
-			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--ping-interval=500ms", "--log-level=debug"},
+			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--ping-interval=500ms", "--batch-size=25", "--log-level=debug"},
 			check: func(t *testing.T, cfg cliConfig) {
 				want := cliConfig{
 					Listen:       ":9100",
@@ -103,6 +104,7 @@ func TestParseConfig(t *testing.T) {
 					Fping:        "/usr/local/bin/fping",
 					Count:        5,
 					PingInterval: 500 * time.Millisecond,
+					BatchSize:    25,
 					LogLevel:     slog.LevelDebug,
 				}
 				if cfg != want {
@@ -141,6 +143,16 @@ func TestParseConfig(t *testing.T) {
 		{
 			name:    "ping-interval exceeds cycle budget",
 			args:    []string{"-p", "60", "-c", "20", "--ping-interval=2101ms"},
+			wantErr: true,
+		},
+		{
+			name:    "batch size zero",
+			args:    []string{"--batch-size", "0"},
+			wantErr: true,
+		},
+		{
+			name:    "batch size negative",
+			args:    []string{"--batch-size", "-1"},
 			wantErr: true,
 		},
 		{
