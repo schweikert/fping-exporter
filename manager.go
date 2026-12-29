@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -231,8 +232,9 @@ type probeBatch struct {
 }
 
 // evictAndSnapshot removes targets that have not been scraped within TargetTTL
-// and partitions remaining active targets by IPFamily. The lock is released
-// before logging evictions or probing so scrapes never stall on I/O.
+// and partitions remaining active targets by IPFamily, sorted deterministically
+// by host. The lock is released before sorting, logging evictions, or probing
+// so scrapes never stall on sorting or I/O.
 func (m *ProbeManager) evictAndSnapshot(now time.Time) ([numIPFamilies][]*Target, int) {
 	var evictedList []evictedTarget
 	var byFamily [numIPFamilies][]*Target
@@ -256,6 +258,17 @@ func (m *ProbeManager) evictAndSnapshot(now time.Time) ([numIPFamilies][]*Target
 		totalActive++
 	}
 	m.mu.Unlock()
+
+	// Sort each family group deterministically by host so batch membership and
+	// per-target probe order stay stable across cycles instead of depending on
+	// random Go map iteration.
+	for i := range byFamily {
+		if len(byFamily[i]) > 1 {
+			slices.SortFunc(byFamily[i], func(a, b *Target) int {
+				return cmp.Compare(a.host, b.host)
+			})
+		}
+	}
 
 	for _, ev := range evictedList {
 		m.logger.Info("evicted idle target",
