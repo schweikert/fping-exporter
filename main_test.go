@@ -78,6 +78,7 @@ func TestParseConfig(t *testing.T) {
 					Count:        20,
 					PingInterval: time.Second,
 					BatchSize:    defaultBatchSize,
+					TargetTTL:    180 * time.Second,
 					LogLevel:     slog.LevelInfo,
 				}
 				if cfg != want {
@@ -89,14 +90,14 @@ func TestParseConfig(t *testing.T) {
 			name: "short flags",
 			args: []string{"-l", "127.0.0.1:9999", "-p", "30", "-f", "/usr/sbin/fping", "-c", "10"},
 			check: func(t *testing.T, cfg cliConfig) {
-				if cfg.Listen != "127.0.0.1:9999" || cfg.Period != 30 || cfg.Fping != "/usr/sbin/fping" || cfg.Count != 10 {
+				if cfg.Listen != "127.0.0.1:9999" || cfg.Period != 30 || cfg.Fping != "/usr/sbin/fping" || cfg.Count != 10 || cfg.TargetTTL != 90*time.Second {
 					t.Errorf("unexpected cfg: %+v", cfg)
 				}
 			},
 		},
 		{
 			name: "long flags",
-			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--ping-interval=500ms", "--batch-size=25", "--log-level=debug"},
+			args: []string{"--listen=:9100", "--period=10", "--fping=/usr/local/bin/fping", "--count=5", "--ping-interval=500ms", "--batch-size=25", "--target-ttl=45s", "--log-level=debug"},
 			check: func(t *testing.T, cfg cliConfig) {
 				want := cliConfig{
 					Listen:       ":9100",
@@ -105,6 +106,7 @@ func TestParseConfig(t *testing.T) {
 					Count:        5,
 					PingInterval: 500 * time.Millisecond,
 					BatchSize:    25,
+					TargetTTL:    45 * time.Second,
 					LogLevel:     slog.LevelDebug,
 				}
 				if cfg != want {
@@ -143,6 +145,16 @@ func TestParseConfig(t *testing.T) {
 		{
 			name:    "ping-interval exceeds cycle budget",
 			args:    []string{"-p", "60", "-c", "20", "--ping-interval=2101ms"},
+			wantErr: true,
+		},
+		{
+			name:    "negative target-ttl",
+			args:    []string{"--target-ttl=-5s"},
+			wantErr: true,
+		},
+		{
+			name:    "zero target-ttl",
+			args:    []string{"--target-ttl=0s"},
 			wantErr: true,
 		},
 		{
