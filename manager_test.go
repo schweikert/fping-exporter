@@ -33,6 +33,7 @@ func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
 }
 
 type fakeProbeCall struct {
+	family   IPFamily
 	hosts    []string
 	deadline time.Time
 }
@@ -48,6 +49,7 @@ func (f *fakeProber) Probe(ctx context.Context, params ProbeParams, hosts []stri
 
 	f.mu.Lock()
 	f.calls = append(f.calls, fakeProbeCall{
+		family:   params.family,
 		hosts:    slices.Clone(hosts),
 		deadline: deadline,
 	})
@@ -142,7 +144,7 @@ func TestProbeManagerBatching(t *testing.T) {
 
 		targets := make([]*Target, 7)
 		for i := range targets {
-			targets[i] = pm.Target(fmt.Sprintf("host-%d.example", i))
+			targets[i] = pm.Target(fmt.Sprintf("host-%d.example", i), IPAny)
 		}
 
 		pm.runCycle(t.Context())
@@ -233,7 +235,7 @@ func TestProbeManagerGracefulShutdownCancelsInFlightProbe(t *testing.T) {
 	}, prober, slog.New(slog.DiscardHandler))
 	t.Cleanup(pm.Close)
 
-	tgt := pm.Target("127.0.0.1")
+	tgt := pm.Target("127.0.0.1", IPAny)
 	// Seed a known measurement before shutdown to ensure shutdown does not clobber it.
 	m, _ := ParseMeasurements("5.0 6.0 7.0")
 	tgt.AddMeasurements(m)
@@ -280,7 +282,7 @@ func TestProbeManagerTickerRunsMultipleCycles(t *testing.T) {
 	}, prober, slog.New(slog.DiscardHandler))
 	t.Cleanup(pm.Close)
 
-	pm.Target("127.0.0.1")
+	pm.Target("127.0.0.1", IPAny)
 
 	for i := range 2 {
 		waitSignal(t, cycles, fmt.Sprintf("timed out waiting for ticker cycle %d", i+1))
@@ -315,7 +317,7 @@ func TestProbeManagerConcurrentTargetRegistrationAndResults(t *testing.T) {
 			defer wg.Done()
 			for i := range 50 {
 				host := fmt.Sprintf("host-%d-%d.example", id, i)
-				pm.Target(host)
+				pm.Target(host, IPAny)
 			}
 		}(g)
 	}
@@ -364,12 +366,12 @@ func TestProbeManagerIdleTargetTTLEviction(t *testing.T) {
 	t.Cleanup(pm.Close)
 
 	// Register two targets at t0.
-	pm.Target("keep.example")
-	pm.Target("stale.example")
+	pm.Target("keep.example", IPAny)
+	pm.Target("stale.example", IPAny)
 
 	// Advance 2m and re-scrape only keep.example.
 	advance(2 * time.Minute)
-	pm.Target("keep.example")
+	pm.Target("keep.example", IPAny)
 
 	// Advance another 2m (total 4m > 3m TTL for stale.example, 2m <= 3m for keep.example).
 	advance(2 * time.Minute)
@@ -409,8 +411,47 @@ func TestProbeManagerIdleTargetTTLEviction(t *testing.T) {
 	if pm2.cfg.TargetTTL != 90*time.Second {
 		t.Errorf("default TargetTTL = %v, want %v", pm2.cfg.TargetTTL, 90*time.Second)
 	}
-	tgt := pm2.Target("clock.example")
+	tgt := pm2.Target("clock.example", IPAny)
 	if got := tgt.LastScraped(); !got.Equal(nowFn()) {
 		t.Errorf("target LastScraped() = %v, want injected clock %v", got, nowFn())
+	}
+}
+
+func TestProbeManagerIPFamilyRouting(t *testing.T) {
+	prober := &fakeProber{}
+	pm := NewProbeManager(ProbeManagerConfig{
+		Period:        60 * time.Second,
+		Count:         3,
+		DefaultFamily: IPv4,
+		InitialDelay:  time.Hour,
+	}, prober, slog.New(slog.DiscardHandler))
+	t.Cleanup(pm.Close)
+
+	tAny := pm.Target("dual.example", IPAny)
+	t4 := pm.Target("dual.example", IPv4)
+	t6 := pm.Target("dual.example", IPv6)
+
+	if tAny == t4 || t4 == t6 || tAny == t6 {
+		t.Error("expected distinct Target instances per IP family")
+	}
+
+	pm.runCycle(context.Background())
+
+	prober.mu.Lock()
+	calls := slices.Clone(prober.calls)
+	prober.mu.Unlock()
+
+	if len(calls) != 3 {
+		t.Fatalf("batch calls = %d, want 3 homogeneous family batches (%+v)", len(calls), calls)
+	}
+	seenFamilies := make(map[IPFamily]bool, 3)
+	for _, c := range calls {
+		seenFamilies[c.family] = true
+		if !slices.Equal(c.hosts, []string{"dual.example"}) {
+			t.Errorf("family %v hosts = %v, want [dual.example]", c.family, c.hosts)
+		}
+	}
+	if !seenFamilies[IPAny] || !seenFamilies[IPv4] || !seenFamilies[IPv6] {
+		t.Errorf("probed families = %v, want all of any, ipv4, ipv6", seenFamilies)
 	}
 }

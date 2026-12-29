@@ -24,17 +24,26 @@ type ProbeParams struct {
 	period       time.Duration
 	count        uint
 	pingInterval time.Duration
+	family       IPFamily
+}
+
+// targetKey uniquely identifies a probed target within a ProbeManager.
+// Targets with different IP families cannot share an fping invocation (-4 vs -6).
+type targetKey struct {
+	host   string
+	family IPFamily
 }
 
 // ProbeManagerConfig configures a ProbeManager.
 type ProbeManagerConfig struct {
-	Period       time.Duration
-	Count        uint
-	PingInterval time.Duration
-	BatchSize    int
-	TargetTTL    time.Duration
-	InitialDelay time.Duration
-	Now          func() time.Time
+	Period        time.Duration
+	Count         uint
+	PingInterval  time.Duration
+	BatchSize     int
+	TargetTTL     time.Duration
+	DefaultFamily IPFamily
+	InitialDelay  time.Duration
+	Now           func() time.Time
 }
 
 // ProbeManager owns registered targets and probes them periodically in
@@ -52,7 +61,7 @@ type ProbeManager struct {
 	mu      sync.RWMutex
 	started bool
 	closed  bool
-	targets map[string]*Target
+	targets map[targetKey]*Target
 }
 
 // NewProbeManager creates a ProbeManager backed by prober.
@@ -89,6 +98,9 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.DefaultFamily >= numIPFamilies {
+		cfg.DefaultFamily = IPAny
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ProbeManager{
 		cfg: cfg,
@@ -96,23 +108,35 @@ func NewProbeManager(cfg ProbeManagerConfig, prober Prober, logger *slog.Logger)
 			period:       cfg.Period,
 			count:        cfg.Count,
 			pingInterval: cfg.PingInterval,
+			family:       cfg.DefaultFamily,
 		},
 		prober:  prober,
 		logger:  logger,
 		ctx:     ctx,
 		cancel:  cancel,
-		targets: make(map[string]*Target),
+		targets: make(map[targetKey]*Target),
 	}
 }
 
-// Target returns the Target for host, touching its scrape timestamp under lock
-// and lazily starting the background probe loop on the first registration.
-func (m *ProbeManager) Target(host string) *Target {
+// DefaultIPFamily returns the configured CLI default address family used when
+// `/probe` requests omit the optional `family` query parameter.
+func (m *ProbeManager) DefaultIPFamily() IPFamily {
+	return m.cfg.DefaultFamily
+}
+
+// Target returns the Target for (host, family), touching its scrape timestamp
+// under lock and lazily starting the background probe loop on the first
+// registration.
+func (m *ProbeManager) Target(host string, family IPFamily) *Target {
+	if family >= numIPFamilies {
+		family = IPAny
+	}
+	key := targetKey{host: host, family: family}
 	now := m.cfg.Now()
 
 	m.mu.RLock()
 	started := m.started
-	t, ok := m.targets[host]
+	t, ok := m.targets[key]
 	if ok {
 		// Touch under the read lock so evictAndSnapshot cannot acquire the
 		// write lock and evict t between the map lookup and Touch.
@@ -124,12 +148,12 @@ func (m *ProbeManager) Target(host string) *Target {
 	}
 
 	m.mu.Lock()
-	t, ok = m.targets[host]
+	t, ok = m.targets[key]
 	if ok {
 		t.Touch(now)
 	} else {
 		t = NewTarget(host, now, m.logger)
-		m.targets[host] = t
+		m.targets[key] = t
 	}
 	// Check m.closed and call wg.Add under m.mu before Close can reach wg.Wait.
 	if !m.started && !m.closed {
@@ -138,6 +162,7 @@ func (m *ProbeManager) Target(host string) *Target {
 			"period", m.params.period,
 			"count", m.params.count,
 			"ping_interval", m.params.pingInterval,
+			"default_family", m.cfg.DefaultFamily.String(),
 			"batch_size", m.cfg.BatchSize,
 			"target_ttl", m.cfg.TargetTTL,
 		)
@@ -195,35 +220,51 @@ func (m *ProbeManager) run() {
 }
 
 type evictedTarget struct {
-	host string
-	idle time.Duration
+	host   string
+	family IPFamily
+	idle   time.Duration
+}
+
+type probeBatch struct {
+	family  IPFamily
+	targets []*Target
 }
 
 // evictAndSnapshot removes targets that have not been scraped within TargetTTL
-// and returns a local snapshot of the remaining active targets. The lock is
-// released before logging evictions or probing so scrapes never stall on I/O.
-func (m *ProbeManager) evictAndSnapshot(now time.Time) []*Target {
+// and partitions remaining active targets by IPFamily. The lock is released
+// before logging evictions or probing so scrapes never stall on I/O.
+func (m *ProbeManager) evictAndSnapshot(now time.Time) ([numIPFamilies][]*Target, int) {
 	var evictedList []evictedTarget
+	var byFamily [numIPFamilies][]*Target
 
 	m.mu.Lock()
-	active := make([]*Target, 0, len(m.targets))
-	for host, t := range m.targets {
+	totalActive := 0
+	for key, t := range m.targets {
 		if m.cfg.TargetTTL > 0 {
 			idle := now.Sub(t.LastScraped())
 			if idle > m.cfg.TargetTTL {
-				delete(m.targets, host)
-				evictedList = append(evictedList, evictedTarget{host: host, idle: idle})
+				delete(m.targets, key)
+				evictedList = append(evictedList, evictedTarget{
+					host:   key.host,
+					family: key.family,
+					idle:   idle,
+				})
 				continue
 			}
 		}
-		active = append(active, t)
+		byFamily[key.family] = append(byFamily[key.family], t)
+		totalActive++
 	}
 	m.mu.Unlock()
 
 	for _, ev := range evictedList {
-		m.logger.Info("evicted idle target", "host", ev.host, "idle", ev.idle)
+		m.logger.Info("evicted idle target",
+			"host", ev.host,
+			"family", ev.family.String(),
+			"idle", ev.idle,
+		)
 	}
-	return active
+	return byFamily, totalActive
 }
 
 // --- Cycle Execution ---
@@ -233,9 +274,21 @@ func (m *ProbeManager) runCycle(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	targets := m.evictAndSnapshot(m.cfg.Now())
-	if len(targets) == 0 {
+	byFamily, totalTargets := m.evictAndSnapshot(m.cfg.Now())
+	if totalTargets == 0 {
 		return
+	}
+
+	batchSize := m.cfg.BatchSize
+	batches := make([]probeBatch, 0, (totalTargets-1)/batchSize+1)
+	for famIdx, group := range byFamily {
+		family := IPFamily(famIdx)
+		for chunk := range slices.Chunk(group, batchSize) {
+			batches = append(batches, probeBatch{
+				family:  family,
+				targets: chunk,
+			})
+		}
 	}
 
 	// Share one cycle-wide deadline (90% of period) across all batches so
@@ -245,9 +298,9 @@ func (m *ProbeManager) runCycle(ctx context.Context) {
 	defer cancel()
 
 	var wg sync.WaitGroup
-	for batch := range slices.Chunk(targets, m.cfg.BatchSize) {
+	for _, pb := range batches {
 		wg.Go(func() {
-			m.runBatch(cycleCtx, batch)
+			m.runBatch(cycleCtx, pb.family, pb.targets)
 		})
 	}
 	wg.Wait()
@@ -255,24 +308,27 @@ func (m *ProbeManager) runCycle(ctx context.Context) {
 
 // runBatch probes batch under ctx (the 90%-of-period cycle deadline) and
 // records parsed measurements, suppressing errors when canceled on shutdown.
-func (m *ProbeManager) runBatch(ctx context.Context, batch []*Target) {
+func (m *ProbeManager) runBatch(ctx context.Context, family IPFamily, batch []*Target) {
 	hosts := make([]string, len(batch))
 	for i, t := range batch {
 		hosts[i] = t.host
 	}
 
-	m.logger.Debug("starting probe batch", "targets", len(hosts))
-	out, err := m.prober.Probe(ctx, m.params, hosts)
+	params := m.params
+	params.family = family
+
+	m.logger.Debug("starting probe batch", "targets", len(hosts), "family", family.String())
+	out, err := m.prober.Probe(ctx, params, hosts)
 	// Never log spurious errors when shutting down or canceled by caller.
 	if m.ctx.Err() != nil || errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
 	if err != nil {
-		m.logger.Error("probe batch failed", "targets", len(hosts), "err", err)
+		m.logger.Error("probe batch failed", "targets", len(hosts), "family", family.String(), "err", err)
 		return
 	}
 
-	m.applyOutput(out)
+	m.applyBatchOutput(batch, out)
 }
 
 // --- Output Parsing ---
@@ -332,19 +388,30 @@ func parseFpingOutput(r io.Reader) (fpingOutput, error) {
 	return out, nil
 }
 
-func (m *ProbeManager) applyOutput(parsed fpingOutput) {
+// applyBatchOutput delivers parsed measurements to matching targets in batch
+// and logs diagnostics or unexpected hosts returned by fping.
+func (m *ProbeManager) applyBatchOutput(batch []*Target, parsed fpingOutput) {
 	for _, diag := range parsed.diagnostics {
 		m.logger.Warn("fping diagnostic", "line", diag)
 	}
 
-	for host, measurements := range parsed.hosts {
-		m.mu.RLock()
-		t, ok := m.targets[host]
-		m.mu.RUnlock()
-		if !ok {
-			m.logger.Warn("fping result for unknown target", "host", host)
-			continue
+	matched := 0
+	for _, t := range batch {
+		if measurements, ok := parsed.hosts[t.host]; ok {
+			t.AddMeasurements(measurements)
+			matched++
 		}
-		t.AddMeasurements(measurements)
+	}
+
+	if matched < len(parsed.hosts) {
+		expected := make(map[string]struct{}, len(batch))
+		for _, t := range batch {
+			expected[t.host] = struct{}{}
+		}
+		for host := range parsed.hosts {
+			if _, ok := expected[host]; !ok {
+				m.logger.Warn("fping result for unknown target", "host", host)
+			}
+		}
 	}
 }

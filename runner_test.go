@@ -219,6 +219,35 @@ func TestResolveBinary(t *testing.T) {
 	}
 }
 
+func TestParseIPFamily(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    IPFamily
+		wantErr bool
+	}{
+		{"", IPAny, true},
+		{" ", IPAny, true},
+		{"any", IPAny, false},
+		{"ipv4", IPv4, false},
+		{"4", IPv4, false},
+		{"IPv6", IPv6, false},
+		{"6", IPv6, false},
+		{"bogus", IPAny, true},
+	}
+	for _, tc := range tests {
+		got, err := ParseIPFamily(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("ParseIPFamily(%q) = %v, want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("ParseIPFamily(%q) = (%v, %v), want (%v, nil)", tc.in, got, err, tc.want)
+		}
+	}
+}
+
 func TestBuildFpingArgs(t *testing.T) {
 	makeHosts := func(n int) []string {
 		hosts := make([]string, n)
@@ -235,50 +264,62 @@ func TestBuildFpingArgs(t *testing.T) {
 		wantPrefix []string
 	}{
 		{
-			name:       "60s/20 2 hosts caps -p at 1000",
-			params:     ProbeParams{period: 60 * time.Second, count: 20},
+			name:       "60s/20 2 hosts any caps -p at 1000",
+			params:     ProbeParams{period: 60 * time.Second, count: 20, family: IPAny},
 			hosts:      []string{"127.0.0.1", "::1"},
 			wantPrefix: []string{"-q", "-p", "1000", "-C", "20", "-i", "100", "-t", "2000", "--"},
 		},
 		{
+			name:       "60s/20 2 hosts ipv4 caps -p at 1000",
+			params:     ProbeParams{period: 60 * time.Second, count: 20, family: IPv4},
+			hosts:      []string{"127.0.0.1", "::1"},
+			wantPrefix: []string{"-q", "-p", "1000", "-C", "20", "-i", "100", "-t", "2000", "-4", "--"},
+		},
+		{
+			name:       "60s/20 2 hosts ipv6 caps -p at 1000",
+			params:     ProbeParams{period: 60 * time.Second, count: 20, family: IPv6},
+			hosts:      []string{"127.0.0.1", "::1"},
+			wantPrefix: []string{"-q", "-p", "1000", "-C", "20", "-i", "100", "-t", "2000", "-6", "--"},
+		},
+		{
 			name:       "300s/20 14 hosts caps -p at 1000 and spreads -i to 71",
-			params:     ProbeParams{period: 300 * time.Second, count: 20},
+			params:     ProbeParams{period: 300 * time.Second, count: 20, family: IPAny},
 			hosts:      makeHosts(14),
 			wantPrefix: []string{"-q", "-p", "1000", "-C", "20", "-i", "71", "-t", "2000", "--"},
 		},
 		{
 			name:       "60s/20 custom 500ms pingInterval",
-			params:     ProbeParams{period: 60 * time.Second, count: 20, pingInterval: 500 * time.Millisecond},
+			params:     ProbeParams{period: 60 * time.Second, count: 20, pingInterval: 500 * time.Millisecond, family: IPAny},
 			hosts:      makeHosts(10),
 			wantPrefix: []string{"-q", "-p", "500", "-C", "20", "-i", "50", "-t", "2000", "--"},
 		},
 		{
 			name:       "10s/20 7 hosts spreads -i and keeps -t 2000",
-			params:     ProbeParams{period: 10 * time.Second, count: 20},
+			params:     ProbeParams{period: 10 * time.Second, count: 20, family: IPAny},
 			hosts:      makeHosts(7),
 			wantPrefix: []string{"-q", "-p", "250", "-C", "20", "-i", "35", "-t", "2000", "--"},
 		},
 		{
 			name:       "15s/20 100 hosts scales -i to 3",
-			params:     ProbeParams{period: 15 * time.Second, count: 20},
+			params:     ProbeParams{period: 15 * time.Second, count: 20, family: IPAny},
 			hosts:      makeHosts(100),
 			wantPrefix: []string{"-q", "-p", "375", "-C", "20", "-i", "3", "-t", "2000", "--"},
 		},
 		{
 			name:       "2s/20 50 hosts clamps -i to 1 and -t to 601",
-			params:     ProbeParams{period: 2 * time.Second, count: 20},
+			params:     ProbeParams{period: 2 * time.Second, count: 20, family: IPAny},
 			hosts:      makeHosts(50),
 			wantPrefix: []string{"-q", "-p", "50", "-C", "20", "-i", "1", "-t", "601", "--"},
 		},
 		{
 			name:       "2s/10 130 oversized hosts stretches round span and clamps -t to 301",
-			params:     ProbeParams{period: 2 * time.Second, count: 10},
+			params:     ProbeParams{period: 2 * time.Second, count: 10, family: IPAny},
 			hosts:      makeHosts(130),
 			wantPrefix: []string{"-q", "-p", "100", "-C", "10", "-i", "1", "-t", "301", "--"},
 		},
 		{
 			name:       "2s/10 160 oversized hosts clamps -t to 100 floor",
-			params:     ProbeParams{period: 2 * time.Second, count: 10},
+			params:     ProbeParams{period: 2 * time.Second, count: 10, family: IPAny},
 			hosts:      makeHosts(160),
 			wantPrefix: []string{"-q", "-p", "100", "-C", "10", "-i", "1", "-t", "100", "--"},
 		},
