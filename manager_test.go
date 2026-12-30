@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -180,11 +181,9 @@ func TestProbeManagerBatching(t *testing.T) {
 			t.Errorf("total probed hosts = %d, want 7", len(seen))
 		}
 		for i, tgt := range targets {
-			tgt.mu.RLock()
-			gotM := tgt.measurements
-			tgt.mu.RUnlock()
-			if gotM == nil || gotM.RTTCount() != 3 {
-				t.Errorf("target %d measurements = %+v, want 3 RTTs", i, gotM)
+			snap := tgt.snapshot.Load()
+			if snap == nil || !snap.probeSuccess || snap.sentTotal != 3 || snap.receivedTotal != 3 || len(snap.quantiles) != 20 {
+				t.Errorf("target %d snapshot = %+v, want healthy 3/3 20-quantile snapshot", i, snap)
 			}
 		}
 	})
@@ -303,6 +302,62 @@ func TestProbeManagerDeterministicSortedBatchOrder(t *testing.T) {
 	}
 }
 
+func TestProbeManagerClearsStaleMetricsOnDNSAndRunnerFailure(t *testing.T) {
+	var failRunner bool
+	var omitBroken bool
+	prober := &fakeProber{
+		fn: func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+			if failRunner {
+				return fpingOutput{}, errors.New("fping exited with code 4: Permission denied")
+			}
+			res := make(map[string]Measurements)
+			for _, h := range hosts {
+				if omitBroken && h == "broken.example" {
+					continue
+				}
+				m, _ := ParseMeasurements("5.0 10.0 15.0")
+				res[h] = m
+			}
+			return fpingOutput{hosts: res}, nil
+		},
+	}
+
+	pm := NewProbeManager(ProbeManagerConfig{
+		Period:       60 * time.Second,
+		Count:        3,
+		BatchSize:    defaultBatchSize,
+		TargetTTL:    3 * time.Minute,
+		InitialDelay: time.Hour,
+	}, prober, slog.New(slog.DiscardHandler))
+	t.Cleanup(pm.Close)
+
+	tGood := pm.Target("good.example", IPAny)
+	tBroken := pm.Target("broken.example", IPAny)
+
+	// Cycle 1: both healthy.
+	pm.runCycle(context.Background())
+	if snap := tBroken.snapshot.Load(); snap == nil || !snap.probeSuccess || len(snap.quantiles) != 20 {
+		t.Fatalf("cycle 1 broken.example snapshot = %+v, want healthy with 20 quantiles", snap)
+	}
+
+	// Cycle 2: broken.example missing from fping output (DNS exit 2).
+	omitBroken = true
+	pm.runCycle(context.Background())
+	if snap := tGood.snapshot.Load(); snap == nil || !snap.probeSuccess {
+		t.Errorf("cycle 2 good.example snapshot = %+v, want healthy", snap)
+	}
+	if snap := tBroken.snapshot.Load(); snap == nil || snap.probeSuccess || snap.hasMeasurements || snap.quantiles != nil {
+		t.Errorf("cycle 2 broken.example snapshot = %+v, want failure with cleared quantiles/loss_ratio", snap)
+	}
+
+	// Cycle 3: runner returns fatal error; all targets in batch must fail.
+	failRunner = true
+	pm.runCycle(context.Background())
+	if snap := tGood.snapshot.Load(); snap == nil || snap.probeSuccess || snap.hasMeasurements || snap.quantiles != nil {
+		t.Errorf("cycle 3 good.example snapshot = %+v, want failure after runner error", snap)
+	}
+}
+
 func TestProbeManagerGracefulShutdownCancelsInFlightProbe(t *testing.T) {
 	started := make(chan struct{})
 	canceled := make(chan struct{})
@@ -324,9 +379,13 @@ func TestProbeManagerGracefulShutdownCancelsInFlightProbe(t *testing.T) {
 	t.Cleanup(pm.Close)
 
 	tgt := pm.Target("127.0.0.1", IPAny)
-	// Seed a known measurement before shutdown to ensure shutdown does not clobber it.
-	m, _ := ParseMeasurements("5.0 6.0 7.0")
-	tgt.AddMeasurements(m)
+	// Seed a known healthy state before shutdown to ensure shutdown does not clobber it.
+	m, err := ParseMeasurements("5.0 6.0 7.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt.UpdateSuccess(time.Now(), m)
+	seeded := tgt.snapshot.Load()
 
 	waitSignal(t, started, "timed out waiting for probe cycle to start")
 
@@ -342,11 +401,8 @@ func TestProbeManagerGracefulShutdownCancelsInFlightProbe(t *testing.T) {
 	// Second Close() must be a safe no-op.
 	pm.Close()
 
-	tgt.mu.RLock()
-	gotM := tgt.measurements
-	tgt.mu.RUnlock()
-	if gotM == nil || gotM.RTTCount() != 3 {
-		t.Errorf("shutdown altered target measurements: %+v", gotM)
+	if snap := tgt.snapshot.Load(); snap != seeded {
+		t.Errorf("shutdown altered healthy target snapshot: got %+v, want %+v", snap, seeded)
 	}
 }
 
@@ -502,6 +558,49 @@ func TestProbeManagerIdleTargetTTLEviction(t *testing.T) {
 	tgt := pm2.Target("clock.example", IPAny)
 	if got := tgt.LastScraped(); !got.Equal(nowFn()) {
 		t.Errorf("target LastScraped() = %v, want injected clock %v", got, nowFn())
+	}
+}
+
+func TestProbeManagerApplyBatchOutputDiagnosticsAndUnknownHost(t *testing.T) {
+	var logBuf strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	mKnown, _ := ParseMeasurements("5.0 6.0")
+	mUnknown, _ := ParseMeasurements("1.0 2.0")
+	prober := &fakeProber{
+		fn: func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+			return fpingOutput{
+				hosts: map[string]Measurements{
+					"known.example":   mKnown,
+					"unknown.example": mUnknown,
+				},
+				diagnostics: []string{"warning: sample diagnostic"},
+			}, nil
+		},
+	}
+
+	pm := NewProbeManager(ProbeManagerConfig{
+		Period:       60 * time.Second,
+		Count:        2,
+		BatchSize:    defaultBatchSize,
+		TargetTTL:    time.Minute,
+		InitialDelay: time.Hour,
+	}, prober, logger)
+	t.Cleanup(pm.Close)
+
+	tgt := pm.Target("known.example", IPAny)
+	pm.runCycle(context.Background())
+
+	mfs := gatherMetricMap(t, tgt.registry)
+	if got := mfs["fping_probe_success"].GetMetric()[0].GetGauge().GetValue(); got != 1 {
+		t.Errorf("known.example fping_probe_success = %v, want 1", got)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "sample diagnostic") {
+		t.Errorf("expected diagnostic warning in logs, got %q", logs)
+	}
+	if !strings.Contains(logs, "unknown.example") {
+		t.Errorf("expected unknown target warning in logs, got %q", logs)
 	}
 }
 

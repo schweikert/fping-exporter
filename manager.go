@@ -320,7 +320,7 @@ func (m *ProbeManager) runCycle(ctx context.Context) {
 }
 
 // runBatch probes batch under ctx (the 90%-of-period cycle deadline) and
-// records parsed measurements, suppressing errors when canceled on shutdown.
+// updates every target in batch, suppressing errors when canceled on shutdown.
 func (m *ProbeManager) runBatch(ctx context.Context, family IPFamily, batch []*Target) {
 	hosts := make([]string, len(batch))
 	for i, t := range batch {
@@ -332,16 +332,21 @@ func (m *ProbeManager) runBatch(ctx context.Context, family IPFamily, batch []*T
 
 	m.logger.Debug("starting probe batch", "targets", len(hosts), "family", family.String())
 	out, err := m.prober.Probe(ctx, params, hosts)
-	// Never log spurious errors when shutting down or canceled by caller.
+	// Never log spurious errors or record failures when shutting down or canceled by caller.
 	if m.ctx.Err() != nil || errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
+
+	now := m.cfg.Now()
 	if err != nil {
 		m.logger.Error("probe batch failed", "targets", len(hosts), "family", family.String(), "err", err)
+		for _, t := range batch {
+			t.UpdateFailure(now)
+		}
 		return
 	}
 
-	m.applyBatchOutput(batch, out)
+	m.applyBatchOutput(now, batch, out)
 }
 
 // --- Output Parsing ---
@@ -401,9 +406,11 @@ func parseFpingOutput(r io.Reader) (fpingOutput, error) {
 	return out, nil
 }
 
-// applyBatchOutput delivers parsed measurements to matching targets in batch
-// and logs diagnostics or unexpected hosts returned by fping.
-func (m *ProbeManager) applyBatchOutput(batch []*Target, parsed fpingOutput) {
+// applyBatchOutput updates every target in batch: hosts present in parsed.hosts
+// receive UpdateSuccess; hosts absent from fping output (for example DNS
+// NXDOMAIN under exit code 2) receive UpdateFailure so stale healthy RTTs are
+// cleared immediately.
+func (m *ProbeManager) applyBatchOutput(now time.Time, batch []*Target, parsed fpingOutput) {
 	for _, diag := range parsed.diagnostics {
 		m.logger.Warn("fping diagnostic", "line", diag)
 	}
@@ -411,8 +418,10 @@ func (m *ProbeManager) applyBatchOutput(batch []*Target, parsed fpingOutput) {
 	matched := 0
 	for _, t := range batch {
 		if measurements, ok := parsed.hosts[t.host]; ok {
-			t.AddMeasurements(measurements)
+			t.UpdateSuccess(now, measurements)
 			matched++
+		} else {
+			t.UpdateFailure(now)
 		}
 	}
 

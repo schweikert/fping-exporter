@@ -463,9 +463,14 @@ func TestRunGracefulShutdownOnSIGTERM(t *testing.T) {
 	}
 }
 
-type stubProber struct{}
+type stubProber struct {
+	fn func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error)
+}
 
-func (stubProber) Probe(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+func (s stubProber) Probe(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+	if s.fn != nil {
+		return s.fn(ctx, params, hosts)
+	}
 	return fpingOutput{hosts: make(map[string]Measurements)}, nil
 }
 
@@ -513,6 +518,72 @@ func TestHTTPHandlers(t *testing.T) {
 			if rec.Code != http.StatusMethodNotAllowed {
 				t.Fatalf("POST %s status = %d, want 405", target, rec.Code)
 			}
+		}
+	})
+
+	t.Run("end-to-end probe scrape exposes OpenMetrics summary", func(t *testing.T) {
+		probed := make(chan struct{}, 1)
+		e2ePM := NewProbeManager(ProbeManagerConfig{
+			Period:       60 * time.Second,
+			Count:        3,
+			InitialDelay: 5 * time.Millisecond,
+		}, stubProber{
+			fn: func(ctx context.Context, params ProbeParams, hosts []string) (fpingOutput, error) {
+				res := make(map[string]Measurements, len(hosts))
+				for _, h := range hosts {
+					m, _ := ParseMeasurements("1.0 2.0 3.0")
+					res[h] = m
+				}
+				select {
+				case probed <- struct{}{}:
+				default:
+				}
+				return fpingOutput{hosts: res}, nil
+			},
+		}, slog.New(slog.DiscardHandler))
+		t.Cleanup(e2ePM.Close)
+		e2eMux := newServeMux(e2ePM)
+
+		const openMetricsAccept = "application/openmetrics-text; version=1.0.0; charset=utf-8"
+
+		// First scrape registers target (cold start).
+		req := httptest.NewRequest(http.MethodGet, "/probe?target=127.0.0.1", nil)
+		req.Header.Set("Accept", openMetricsAccept)
+		rec := httptest.NewRecorder()
+		e2eMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("initial GET /probe status = %d, want 200", rec.Code)
+		}
+
+		select {
+		case <-probed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for probe cycle")
+		}
+
+		// Wait briefly until snapshot is applied after Probe returns.
+		var body, contentType string
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			req = httptest.NewRequest(http.MethodGet, "/probe?target=127.0.0.1", nil)
+			req.Header.Set("Accept", openMetricsAccept)
+			rec = httptest.NewRecorder()
+			e2eMux.ServeHTTP(rec, req)
+			body = rec.Body.String()
+			contentType = rec.Header().Get("Content-Type")
+			if strings.Contains(body, "fping_probe_success 1") {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !strings.Contains(contentType, "application/openmetrics-text") {
+			t.Errorf("Content-Type = %q, want application/openmetrics-text", contentType)
+		}
+		if !strings.Contains(body, "fping_probe_success 1") || !strings.Contains(body, `fping_rtt_seconds{quantile="0.5"} 0.002`) {
+			t.Fatalf("unexpected /probe body:\n%s", body)
+		}
+		if !strings.HasSuffix(body, "# EOF\n") {
+			t.Errorf("OpenMetrics body does not end with # EOF\\n:\n%s", body)
 		}
 	})
 

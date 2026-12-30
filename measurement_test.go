@@ -2,6 +2,8 @@ package main
 
 import (
 	"math"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -140,6 +142,127 @@ func TestParseMeasurements(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMeasurementsQuantile(t *testing.T) {
+	t.Run("all lost and zero value return (0, false)", func(t *testing.T) {
+		m, err := ParseMeasurements("- - -")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for _, sample := range []Measurements{m, {}} {
+			if got, ok := sample.Quantile(0.5); ok || got != 0 {
+				t.Errorf("Quantile(0.5) on empty/all-lost = (%g, %v), want (0, false)", got, ok)
+			}
+		}
+	})
+
+	t.Run("invalid q returns (0, false)", func(t *testing.T) {
+		m, err := ParseMeasurements("10 20 30")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for _, q := range []float64{-0.1, 1.1, math.NaN(), math.Inf(-1), math.Inf(1)} {
+			if got, ok := m.Quantile(q); ok || got != 0 {
+				t.Errorf("Quantile(%v) = (%g, %v), want (0, false)", q, got, ok)
+			}
+		}
+	})
+
+	t.Run("20 received probes match exact quantile ranks", func(t *testing.T) {
+		// Unsorted 1..20 ms so sorting is also exercised.
+		m, err := ParseMeasurements("20 1 19 2 18 3 17 4 16 5 15 6 14 7 13 8 12 9 11 10")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for i, q := range summaryQuantiles {
+			got, ok := m.Quantile(q)
+			if !ok {
+				t.Fatalf("Quantile(%g) returned ok=false", q)
+			}
+			want := float64(i+1) / 1000.0
+			if !almostEqual(got, want, 1e-12) {
+				t.Errorf("Quantile(%g) = %g, want %g", q, got, want)
+			}
+		}
+	})
+
+	t.Run("even sample count uses nearest-rank lower median", func(t *testing.T) {
+		m, err := ParseMeasurements("20 10")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, ok := m.Quantile(0.5); !ok || !almostEqual(got, 0.010, 1e-12) {
+			t.Errorf("Quantile(0.5) on 2 samples = (%g, %v), want (0.010, true)", got, ok)
+		}
+		if got, ok := m.Quantile(0.51); !ok || !almostEqual(got, 0.020, 1e-12) {
+			t.Errorf("Quantile(0.51) on 2 samples = (%g, %v), want (0.020, true)", got, ok)
+		}
+	})
+
+	t.Run("100 samples exercise IEEE-754 overshoot and undershoot boundaries", func(t *testing.T) {
+		parts := make([]string, 100)
+		for i := range parts {
+			parts[i] = strconv.Itoa(i + 1)
+		}
+		m, err := ParseMeasurements(strings.Join(parts, " "))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for _, tc := range []struct {
+			q    float64
+			want float64
+		}{
+			// IEEE-754 products slightly above exact integers (0.55*100 = 55.00000000000001, etc.).
+			{0.07, 0.007},
+			{0.14, 0.014},
+			{0.55, 0.055},
+			// IEEE-754 products slightly below exact integers (0.29*100 = 28.999999999999996, etc.).
+			{0.29, 0.029},
+			{0.57, 0.057},
+			{0.58, 0.058},
+		} {
+			got, ok := m.Quantile(tc.q)
+			if !ok || !almostEqual(got, tc.want, 1e-12) {
+				t.Errorf("Quantile(%g) on 100 samples = (%g, %v), want (%g, true)", tc.q, got, ok, tc.want)
+			}
+		}
+	})
+
+	t.Run("partial loss keeps median anchored to received RTTs", func(t *testing.T) {
+		// 3 received (10, 20, 30 ms) and 3 lost: median should be 20 ms, not 30 ms or NaN.
+		m, err := ParseMeasurements("30 - 10 - 20 -")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for _, tc := range []struct {
+			q    float64
+			want float64
+		}{
+			{0.0, 0.010},
+			{0.05, 0.010},
+			{0.5, 0.020},
+			{1.0, 0.030},
+		} {
+			got, ok := m.Quantile(tc.q)
+			if !ok || !almostEqual(got, tc.want, 1e-12) {
+				t.Errorf("Quantile(%g) = (%g, %v), want (%g, true)", tc.q, got, ok, tc.want)
+			}
+		}
+	})
+
+	t.Run("single received probe", func(t *testing.T) {
+		m, err := ParseMeasurements("- 12.5 -")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for _, q := range []float64{0.05, 0.5, 1.0} {
+			got, ok := m.Quantile(q)
+			if !ok || !almostEqual(got, 0.0125, 1e-12) {
+				t.Errorf("Quantile(%g) = (%g, %v), want (0.0125, true)", q, got, ok)
+			}
+		}
+	})
 }
 
 func BenchmarkParseMeasurements(b *testing.B) {

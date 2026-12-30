@@ -283,8 +283,7 @@ func newProbeHandler(pm *ProbeManager) http.HandlerFunc {
 		}
 
 		target := pm.Target(host, family)
-		h := promhttp.HandlerFor(target.registry, promhttp.HandlerOpts{})
-		h.ServeHTTP(w, r)
+		target.Handler().ServeHTTP(w, r)
 	}
 }
 
